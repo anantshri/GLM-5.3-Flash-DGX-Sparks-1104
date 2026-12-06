@@ -1,0 +1,658 @@
+From 497526b6e1fe0465ccf4624c0f094f74acab0652 Mon Sep 17 00:00:00 2001
+From: aleka07 <alikhan.amirkhan@gmail.com>
+Date: Sat, 5 Dec 2026 02:23:16 +0500
+Subject: [PATCH 22/34] L6: opt-in top-k tail pruning with OOB/NaN guards and
+ zero-spill dsel_merge
+
+---
+ zig/kernels/cuda/experts.cu              |  27 +++--
+ zig/kernels/cuda/glm_glue_moe.cuh        |  32 +++++-
+ zig/kernels/cuda/glm_glue_rows.cuh       |   3 +-
+ zig/kernels/cuda/glm_index_decode.cuh    | 125 +++++++++++------------
+ zig/src/families/glm/cuda_engine.zig     |   4 +-
+ zig/src/families/glm/cuda_forward.zig    |   5 +-
+ zig/src/families/glm/cuda_glue.zig       |   7 +-
+ zig/src/families/glm/cuda_lane_costs.zig |   7 +-
+ zig/src/families/glm/cuda_moe.zig        |  13 ++-
+ zig/src/families/glm/cuda_prompts.zig    |   5 +
+ zig/src/families/glm/cuda_ranks.zig      |  35 +++++++
+ zig/src/families/glm/cuda_ranks_test.zig |  68 +++++++++++-
+ 12 files changed, 246 insertions(+), 85 deletions(-)
+
+diff --git a/zig/kernels/cuda/experts.cu b/zig/kernels/cuda/experts.cu
+index 95c3dd8..f8966d3 100644
+--- a/zig/kernels/cuda/experts.cu
++++ b/zig/kernels/cuda/experts.cu
+@@ -207,8 +207,9 @@ __global__ void __launch_bounds__(PLAN_THREADS)
+   __syncthreads();
+   for (int p = tid; p < P; p += PLAN_THREADS) {
+     const int e = picks[p];
+-    pk[p] = e;
+-    atomicAdd(&cnt[e], 1);
++    const int v = (e >= 0 && e < E) ? e : -1;
++    pk[p] = v;
++    if (v >= 0) atomicAdd(&cnt[v], 1);
+   }
+   __syncthreads();
+   const int o = place_items(tid < E ? cnt[tid] : 0, E, T, items, counts);
+@@ -216,6 +217,7 @@ __global__ void __launch_bounds__(PLAN_THREADS)
+   __syncthreads();
+   for (int p = tid; p < P; p += PLAN_THREADS) {
+     const int e = pk[p];
++    if (e < 0) continue;
+     int rank = 0;
+     for (int q = 0; q < p; ++q) rank += pk[q] == e;
+     members[off[e] + rank] = p;
+@@ -235,8 +237,9 @@ __global__ void __launch_bounds__(PLAN_THREADS)
+   __syncthreads();
+   for (int p = tid; p < P; p += PLAN_THREADS) {
+     const int e = picks[p];
+-    pk[p] = e;
+-    atomicAdd(&cnt[e], 1);
++    const int v = (e >= 0 && e < E) ? e : -1;
++    pk[p] = v;
++    if (v >= 0) atomicAdd(&cnt[v], 1);
+   }
+   __syncthreads();
+   const int o = place_items(tid < E ? cnt[tid] : 0, E, T, items, counts);
+@@ -244,6 +247,7 @@ __global__ void __launch_bounds__(PLAN_THREADS)
+   __syncthreads();
+   for (int p = tid; p < P; p += PLAN_THREADS) {
+     const int e = pk[p];
++    if (e < 0) continue;
+     int rank = 0;
+     for (int q = 0; q < p; ++q) rank += pk[q] == e;
+     members[off[e] + rank] = p;
+@@ -257,8 +261,9 @@ __device__ __forceinline__ void rank_pairs(const int* __restrict__ picks, int P,
+   for (int e = tid; e < E; e += PLAN_THREADS) cnt[e] = 0;
+   __syncthreads();
+   const int p = blockIdx.x * PLAN_THREADS + tid;
+-  const bool ok = p < P;
+-  const int e = ok ? picks[p] : -1 - lane;
++  const int raw = p < P ? picks[p] : -1;
++  const bool ok = p < P && raw >= 0 && raw < E;
++  const int e = ok ? raw : -1 - lane;
+   const unsigned same = __match_any_sync(0xffffffffu, e);
+   const int below = __popc(same & ((1u << lane) - 1u));
+   for (int w = 0; w < PLAN_THREADS / 32; ++w) {
+@@ -304,7 +309,10 @@ __global__ void __launch_bounds__(PLAN_THREADS)
+ __global__ void plan_scatter(const int* __restrict__ picks, int P, int E, const int* __restrict__ rank,
+                              const int* __restrict__ hist, int* __restrict__ members) {
+   const int p = blockIdx.x * blockDim.x + threadIdx.x;
+-  if (p < P) members[hist[(size_t)(p / PLAN_THREADS) * E + picks[p]] + rank[p]] = p;
++  if (p < P) {
++    const int e = picks[p];
++    if (e >= 0 && e < E) members[hist[(size_t)(p / PLAN_THREADS) * E + e] + rank[p]] = p;
++  }
+ }
+ 
+ // plan_scatter over the first *rows rows' pairs (per a row).
+@@ -312,7 +320,10 @@ __global__ void plan_scatter_rows(const int* __restrict__ picks, int P, int E, c
+                                   const int* __restrict__ hist, int* __restrict__ members, const int* __restrict__ rows,
+                                   int per) {
+   const int p = blockIdx.x * blockDim.x + threadIdx.x;
+-  if (p < min(P, *rows * per)) members[hist[(size_t)(p / PLAN_THREADS) * E + picks[p]] + rank[p]] = p;
++  if (p < min(P, *rows * per)) {
++    const int e = picks[p];
++    if (e >= 0 && e < E) members[hist[(size_t)(p / PLAN_THREADS) * E + e] + rank[p]] = p;
++  }
+ }
+ 
+ } // namespace tf_experts
+diff --git a/zig/kernels/cuda/glm_glue_moe.cuh b/zig/kernels/cuda/glm_glue_moe.cuh
+index 3926c03..d7e3e47 100644
+--- a/zig/kernels/cuda/glm_glue_moe.cuh
++++ b/zig/kernels/cuda/glm_glue_moe.cuh
+@@ -23,9 +23,10 @@ extern "C" __global__ void __launch_bounds__(128)
+ }
+ 
+ // glue._topk, a warp a row: top_k by sigmoid + bias (ties to lower id), normed if `norm`, x scale; then shared expert.
++// Opt-in confidence-gated tail pruning (tau > 0): keeps ranks < k_min or normalized weight >= tau, drops tail to ne + 1 / 0.
+ extern "C" __global__ void __launch_bounds__(32)
+     tf_glm_topk(const float* logits, const float* bias, int* pick, float* wts, float scale, int ne, int top_k,
+-                int norm) {
++                int norm, float tau, int k_min, int renorm) {
+   glm_pdl::enter();
+   constexpr int MAXE = 16;  // 512 experts a row
+   const int64_t r = blockIdx.x;
+@@ -59,10 +60,33 @@ extern "C" __global__ void __launch_bounds__(32)
+       mine_id = id;
+     }
+   }
++  if (tau <= 0.0f) {
++    if (lane < top_k) {
++      const float v = norm ? div_full(mine, total + 1e-20f) : mine;
++      pick[r * (top_k + 1) + lane] = mine_id;
++      wts[r * (top_k + 1) + lane] = __fmul_rn(v, scale);
++    } else if (lane == top_k) {
++      pick[r * (top_k + 1) + lane] = ne;
++      wts[r * (top_k + 1) + lane] = 1.0f;
++    }
++    return;
++  }
++  const float p_norm = lane < top_k ? div_full(mine, total + 1e-20f) : 0.0f;
++  const bool keep = lane < top_k && (lane < k_min || p_norm >= tau);
++  float kept_sum = 0.0f;
++  if (renorm) {
++    const float contrib = keep ? mine : 0.0f;
++    for (int k = 0; k < top_k; ++k) kept_sum = kept_sum + __shfl_sync(0xffffffffu, contrib, k);
++  }
+   if (lane < top_k) {
+-    const float v = norm ? div_full(mine, total + 1e-20f) : mine;
+-    pick[r * (top_k + 1) + lane] = mine_id;
+-    wts[r * (top_k + 1) + lane] = __fmul_rn(v, scale);
++    if (keep) {
++      const float v = norm ? (renorm ? div_full(mine, kept_sum + 1e-20f) : p_norm) : mine;
++      pick[r * (top_k + 1) + lane] = mine_id;
++      wts[r * (top_k + 1) + lane] = __fmul_rn(v, scale);
++    } else {
++      pick[r * (top_k + 1) + lane] = ne + 1;
++      wts[r * (top_k + 1) + lane] = 0.0f;
++    }
+   } else if (lane == top_k) {
+     pick[r * (top_k + 1) + lane] = ne;
+     wts[r * (top_k + 1) + lane] = 1.0f;
+diff --git a/zig/kernels/cuda/glm_glue_rows.cuh b/zig/kernels/cuda/glm_glue_rows.cuh
+index d141895..999f25c 100644
+--- a/zig/kernels/cuda/glm_glue_rows.cuh
++++ b/zig/kernels/cuda/glm_glue_rows.cuh
+@@ -128,13 +128,14 @@ extern "C" __global__ void tf_glm_combine(
+   const int64_t r = blockIdx.x;
+   float a[8] = {};
+   for (int k = 0; k < slots; ++k) {
++    const float w = wts[r * slots + k];
++    if (w == 0.0f) continue;
+     const int64_t i = (r * slots + k) * d + c;
+     float v[8];
+     if (y_f32)
+       glm_glue::ld8(static_cast<const float*>(y) + i, v);
+     else
+       glm_glue::ld8(static_cast<const __nv_bfloat16*>(y) + i, v);
+-    const float w = wts[r * slots + k];
+     for (int j = 0; j < 8; ++j) a[j] = __fmaf_rn(v[j], w, a[j]);
+   }
+   float* o = out + r * d + c;
+diff --git a/zig/kernels/cuda/glm_index_decode.cuh b/zig/kernels/cuda/glm_index_decode.cuh
+index 3275a68..3c108f8 100644
+--- a/zig/kernels/cuda/glm_index_decode.cuh
++++ b/zig/kernels/cuda/glm_index_decode.cuh
+@@ -39,9 +39,9 @@ __device__ __forceinline__ void hist_add(int* hist, int b) {
+ __device__ __forceinline__ void digit_of(const int* hist, int need, uint32_t prefix, int shift, uint32_t* sh_prefix,
+                                          int* sh_need) {
+   const int lane = threadIdx.x & 31;
+-  int h[8], own = 0;
++  int own = 0;
+ #pragma unroll
+-  for (int j = 0; j < 8; ++j) own += h[j] = hist[255 - 8 * lane - j];
++  for (int j = 0; j < 8; ++j) own += hist[255 - 8 * lane - j];
+   int upto = own;
+ #pragma unroll
+   for (int o = 1; o < 32; o <<= 1) {
+@@ -52,11 +52,12 @@ __device__ __forceinline__ void digit_of(const int* hist, int need, uint32_t pre
+   if (lane == (hit ? __ffs(hit) - 1 : 31)) {  // no bin reaching need: digit 0 and need less every key, as select_rows
+     int above = upto - own, digit = 0;
+     for (int j = 0; j < 8; ++j) {
+-      if (above + h[j] >= need) {
++      const int hj = hist[255 - 8 * lane - j];
++      if (above + hj >= need) {
+         digit = 255 - 8 * lane - j;
+         break;
+       }
+-      above += h[j];
++      above += hj;
+     }
+     *sh_need = need - above;
+     *sh_prefix = prefix | ((uint32_t)digit << shift);
+@@ -76,7 +77,7 @@ __device__ __forceinline__ int block_scan(int v, int (*wsum)[T / 32], int slot,
+   if (lane == 31) wsum[slot][warp] = inc;
+   __syncthreads();
+   int before = inc - v, all = 0;
+-#pragma unroll
++#pragma unroll 4
+   for (int w = 0; w < T / 32; ++w) {
+     const int s = wsum[slot][w];
+     if (w < warp) before += s;
+@@ -131,6 +132,7 @@ __device__ void select_core(Sel<T>& sh, const Src& src, int n, int K, int64_t* _
+   const int t = threadIdx.x;
+   uint32_t prefix = 0, fixed = 0;
+   int need = K;
++#pragma unroll 1
+   for (int shift = 24; shift >= 0; shift -= 8) {  // four 8-bit radix passes find the K-th best key
+     for (int b = t; b < 256; b += T) sh.hist[b] = 0;
+     __syncthreads();
+@@ -269,68 +271,65 @@ extern "C" __global__ void __launch_bounds__(glm_dsel::T2)
+   int64_t* out = OUT + r * K;
+   const int t = threadIdx.x;
+   const RowSrc whole{row, NP, (reinterpret_cast<uintptr_t>(row) & 15) == 0};
+-  if (NP <= CAP) {  // path 0: the whole row in one select
+-    select_core<T2>(sm.sel, whole, NP, K, out);
+-    if (PATH != nullptr && t == 0) PATH[r] = 0;
+-    return;
+-  }
+-  const uint32_t* gt = bits + r * 2 * words;
+-  const uint32_t* eq = gt + words;
+-  const int nw = (NP + 31) / 32, per = (nw + T2 - 1) / T2;
+-  const int wa = min(nw, t * per), wb = min(nw, wa + per);  // this thread's words, in pool order
+-  int cg = 0, ce = 0;
+-  for (int w = wa; w < wb; ++w) {
+-    cg += __popc(gt[w]);
+-    ce += __popc(eq[w]);
+-  }
+-  int n_gt, n_eq;
+-  const int gt_before = block_scan<T2>(cg, sm.sel.wsum, 0, &n_gt);
+-  const int eq_before = block_scan<T2>(ce, sm.sel.wsum, 1, &n_eq);
+-  const int n_ge = n_gt + n_eq;
+-  int path;
+-  if (n_gt < K && K <= n_ge) {
+-    // Path 3, ties at the floor: every gt pool, and the eq pools of eq rank under K - n_gt, in pool order.
+-    const int need = K - n_gt;
+-    int seen = eq_before, cs = 0;
++  int path = 0;
++  if (NP > CAP) {
++    const uint32_t* gt = bits + r * 2 * words;
++    const uint32_t* eq = gt + words;
++    const int nw = (NP + 31) / 32, per = (nw + T2 - 1) / T2;
++    const int wa = min(nw, t * per), wb = min(nw, wa + per);  // this thread's words, in pool order
++    int cg = 0, ce = 0;
+     for (int w = wa; w < wb; ++w) {
+-      const uint32_t e = eq[w];
+-      uint32_t take = 0, m = e;
+-      for (int q = min(__popc(e), max(0, need - seen)); q > 0; --q) {
+-        take |= m & (0u - m);
+-        m &= m - 1;
+-      }
+-      cs += __popc(gt[w] | take);
+-      seen += __popc(e);
++      cg += __popc(gt[w]);
++      ce += __popc(eq[w]);
+     }
+-    int all;
+-    int at = block_scan<T2>(cs, sm.sel.wsum, 0, &all);
+-    seen = eq_before;
+-    for (int w = wa; w < wb; ++w) {
+-      const uint32_t e = eq[w];
+-      uint32_t take = 0, m = e;
+-      for (int q = min(__popc(e), max(0, need - seen)); q > 0; --q) {
+-        take |= m & (0u - m);
+-        m &= m - 1;
++    int n_gt, n_eq;
++    const int gt_before = block_scan<T2>(cg, sm.sel.wsum, 0, &n_gt);
++    const int eq_before = block_scan<T2>(ce, sm.sel.wsum, 1, &n_eq);
++    const int n_ge = n_gt + n_eq;
++    if (n_gt < K && K <= n_ge) {
++      // Path 3, ties at the floor: every gt pool, and the eq pools of eq rank under K - n_gt, in pool order.
++      const int need = K - n_gt;
++      int seen = eq_before, cs = 0;
++      for (int w = wa; w < wb; ++w) {
++        const uint32_t e = eq[w];
++        uint32_t take = 0, m = e;
++        for (int q = min(__popc(e), max(0, need - seen)); q > 0; --q) {
++          take |= m & (0u - m);
++          m &= m - 1;
++        }
++        cs += __popc(gt[w] | take);
++        seen += __popc(e);
++      }
++      int all;
++      int at = block_scan<T2>(cs, sm.sel.wsum, 0, &all);
++      seen = eq_before;
++      for (int w = wa; w < wb; ++w) {
++        const uint32_t e = eq[w];
++        uint32_t take = 0, m = e;
++        for (int q = min(__popc(e), max(0, need - seen)); q > 0; --q) {
++          take |= m & (0u - m);
++          m &= m - 1;
++        }
++        seen += __popc(e);
++        for (uint32_t s = gt[w] | take; s != 0; s &= s - 1) out[at++] = (int64_t)w * 32 + (__ffs(s) - 1);
+       }
+-      seen += __popc(e);
+-      for (uint32_t s = gt[w] | take; s != 0; s &= s - 1) out[at++] = (int64_t)w * 32 + (__ffs(s) - 1);
++      path = 3;
++    } else if ((K <= n_ge && n_ge <= CAP) || (K <= n_gt && n_gt <= CAP)) {
++      // Path 1: every pool at or above the floor (or above it, when those hold K) in pool order holds the K best.
++      const bool with_eq = n_ge <= CAP;
++      const int n = with_eq ? n_ge : n_gt;
++      int at = with_eq ? gt_before + eq_before : gt_before;
++      for (int w = wa; w < wb; ++w)
++        for (uint32_t s = gt[w] | (with_eq ? eq[w] : 0u); s != 0; s &= s - 1) sm.idx[at++] = w * 32 + (__ffs(s) - 1);
++      __syncthreads();  // then their keys, spread over the threads (candidates may crowd a few threads' words)
++      for (int c = t; c < n; c += T2) sm.key[c] = order_key(row[sm.idx[c]]);
++      __syncthreads();
++      select_core<T2>(sm.sel, CandSrc{sm.key, sm.idx, n}, n, K, out);
++      path = 1;
++    } else {  // path 2: the floor overshot, or far too many above it: the whole row after the candidates missed
++      path = 2;
+     }
+-    path = 3;
+-  } else if ((K <= n_ge && n_ge <= CAP) || (K <= n_gt && n_gt <= CAP)) {
+-    // Path 1: every pool at or above the floor (or above it, when those hold K) in pool order holds the K best.
+-    const bool with_eq = n_ge <= CAP;
+-    const int n = with_eq ? n_ge : n_gt;
+-    int at = with_eq ? gt_before + eq_before : gt_before;
+-    for (int w = wa; w < wb; ++w)
+-      for (uint32_t s = gt[w] | (with_eq ? eq[w] : 0u); s != 0; s &= s - 1) sm.idx[at++] = w * 32 + (__ffs(s) - 1);
+-    __syncthreads();  // then their keys, spread over the threads (candidates may crowd a few threads' words)
+-    for (int c = t; c < n; c += T2) sm.key[c] = order_key(row[sm.idx[c]]);
+-    __syncthreads();
+-    select_core<T2>(sm.sel, CandSrc{sm.key, sm.idx, n}, n, K, out);
+-    path = 1;
+-  } else {  // path 2: the floor overshot, or far too many above it: the whole row after the candidates missed
+-    select_core<T2>(sm.sel, whole, NP, K, out);
+-    path = 2;
+   }
++  if (path == 0 || path == 2) select_core<T2>(sm.sel, whole, NP, K, out);
+   if (PATH != nullptr && t == 0) PATH[r] = path;
+ }
+diff --git a/zig/src/families/glm/cuda_engine.zig b/zig/src/families/glm/cuda_engine.zig
+index 25573b6..87e7d89 100644
+--- a/zig/src/families/glm/cuda_engine.zig
++++ b/zig/src/families/glm/cuda_engine.zig
+@@ -297,7 +297,7 @@ pub const Engine = struct {
+     pub fn view(e: *Engine, b: *fw.Buffers, out: *[1]fw.Rank) fw.Forward {
+         out.* = .{.{ .w = &e.w, .st = &e.cur.st, .b = b }};
+         const im: ?fw.ImageRows = if (e.images) |v| .{ .v = v, .slot = e.slot } else null;
+-        return .{ .d = e.d, .m = &e.m, .stream = e.stream, .ranks = out, .exchange = e.exchange(), .pieces = prompt_pair.piecesOf(e, b), .split = e.settings.split, .ring = e.settings.ring, .kda_wide = e.settings.kda_wide, .images = im, .taps = if (e.drafter) |dr| dr.taps(b == &e.bp) else null, .l2pf = if (e.l2pf) |*p| p else null, .kv = e.kvCtx() };
++        return .{ .d = e.d, .m = &e.m, .stream = e.stream, .ranks = out, .exchange = e.exchange(), .pieces = prompt_pair.piecesOf(e, b), .split = e.settings.split, .ring = e.settings.ring, .kda_wide = e.settings.kda_wide, .images = im, .taps = if (e.drafter) |dr| dr.taps(b == &e.bp) else null, .l2pf = if (e.l2pf) |*p| p else null, .kv = e.kvCtx(), .topk_tau = e.settings.topk_tau, .topk_min = e.settings.topk_min, .topk_renorm = e.settings.topk_renorm };
+     }
+ 
+     /// TF_GLM_KV_SHARD: the exchange room for owner-computed attention (a prompt chunk's rows of this rank's heads,
+@@ -535,7 +535,7 @@ pub const Engine = struct {
+             rows += p.ids.len;
+         }
+         var one: [1]fw.Rank = .{.{ .w = &e.w, .st = segs[0].st, .b = b, .segs = segs[0..parts.len] }};
+-        const f: fw.Forward = .{ .d = e.d, .m = &e.m, .stream = e.stream, .ranks = &one, .exchange = e.exchange(), .pieces = null, .split = e.settings.split, .ring = e.settings.ring, .kda_wide = e.settings.kda_wide, .taps = if (e.drafter) |dr| dr.taps(false) else null, .l2pf = if (e.l2pf) |*p| p else null, .kv = e.kvCtx() };
++        const f: fw.Forward = .{ .d = e.d, .m = &e.m, .stream = e.stream, .ranks = &one, .exchange = e.exchange(), .pieces = null, .split = e.settings.split, .ring = e.settings.ring, .kda_wide = e.settings.kda_wide, .taps = if (e.drafter) |dr| dr.taps(false) else null, .l2pf = if (e.l2pf) |*p| p else null, .kv = e.kvCtx(), .topk_tau = e.settings.topk_tau, .topk_min = e.settings.topk_min, .topk_renorm = e.settings.topk_renorm };
+         try f.run(@ptrCast(ids[0..rows]));
+         if (e.drafter) |dr| for (parts, segs[0..parts.len], 0..) |p, g, i| try dr.noteVerify(p.slot, g.row0, g.rows, g.st.pos, i == 0);
+         for (parts, segs[0..parts.len]) |p, g| {
+diff --git a/zig/src/families/glm/cuda_forward.zig b/zig/src/families/glm/cuda_forward.zig
+index 3b096c6..f00f351 100644
+--- a/zig/src/families/glm/cuda_forward.zig
++++ b/zig/src/families/glm/cuda_forward.zig
+@@ -160,6 +160,9 @@ pub const Forward = struct {
+     index_split: bool = false, // TF_GLM_INDEX_SPLIT: this prompt chunk's indexer rows split across the ranks (rank 0's choice)
+     l2pf: ?*const l2pf_mod.L2pf = null, // TF_GLM_L2PF: a decode window's sites read their next weights into L2
+     kv: ?*const kv_attn.Ctx = null, // TF_GLM_KV_SHARD: owner-computed attention's exchange room (null: unsharded)
++    topk_tau: f32 = 0.0, // TF_GLM_TOPK_TAU: opt-in tail-expert pruning threshold (0: off, stock exact)
++    topk_min: u8 = 6, // TF_GLM_TOPK_MIN: minimum routed experts kept per row when pruning is enabled
++    topk_renorm: bool = true, // TF_GLM_TOPK_RENORM: renormalize kept routed weights before scaling
+ 
+     /// TF_GLM_L2PF on this forward: a decode window of this process's one rank (a prompt chunk reads at full rate).
+     pub fn prefetch(f: *const Forward) ?*const l2pf_mod.L2pf {
+@@ -259,7 +262,7 @@ pub const Forward = struct {
+     }
+ 
+     fn moeKernels(f: *const Forward) moe.Kernels {
+-        return .{ .set = f.set(), .experts = &f.m.experts, .exl3 = &f.m.exl3, .put_slot = f.m.put_slot, .prof = f.prof };
++        return .{ .set = f.set(), .experts = &f.m.experts, .exl3 = &f.m.exl3, .put_slot = f.m.put_slot, .prof = f.prof, .topk_tau = f.topk_tau, .topk_min = f.topk_min, .topk_renorm = f.topk_renorm };
+     }
+ 
+     pub const Site = enum { mixer, ffn };
+diff --git a/zig/src/families/glm/cuda_glue.zig b/zig/src/families/glm/cuda_glue.zig
+index 7329a6b..85258dc 100644
+--- a/zig/src/families/glm/cuda_glue.zig
++++ b/zig/src/families/glm/cuda_glue.zig
+@@ -194,9 +194,14 @@ pub fn router(set: Set, stream: cuda.Stream, x: u64, x_stride: usize, w: u64, ou
+ 
+ /// glue.select: top_k by sigmoid + bias (lower id on ties), normed if `norm`, times `scale`, then the shared expert.
+ pub fn select(set: Set, stream: cuda.Stream, logits: u64, bias: u64, pick: u64, wts: u64, rows: usize, top_k: usize, experts: usize, scale: f32, norm: bool) !void {
++    return selectPruned(set, stream, logits, bias, pick, wts, rows, top_k, experts, scale, norm, 0.0, 1, true);
++}
++
++/// glue.select with opt-in confidence-gated tail pruning (`tau == 0.0` bypasses pruning for stock bit-exact output).
++pub fn selectPruned(set: Set, stream: cuda.Stream, logits: u64, bias: u64, pick: u64, wts: u64, rows: usize, top_k: usize, experts: usize, scale: f32, norm: bool, tau: f32, k_min: usize, renorm: bool) !void {
+     if (experts > 512 or top_k >= 32) return error.TopkTooWide;
+     var a: cuda.Args = .{};
+-    inline for (.{ logits, bias, pick, wts, scale, cint(experts), cint(top_k), @as(c_int, @intFromBool(norm)) }) |v| a.add(v);
++    inline for (.{ logits, bias, pick, wts, scale, cint(experts), cint(top_k), @as(c_int, @intFromBool(norm)), tau, cint(k_min), @as(c_int, @intFromBool(renorm)) }) |v| a.add(v);
+     try cuda_pdl.launch(set.glue.topk, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 32 } }, stream, &a);
+ }
+ 
+diff --git a/zig/src/families/glm/cuda_lane_costs.zig b/zig/src/families/glm/cuda_lane_costs.zig
+index 3e798ed..ac35b1d 100644
+--- a/zig/src/families/glm/cuda_lane_costs.zig
++++ b/zig/src/families/glm/cuda_lane_costs.zig
+@@ -150,13 +150,16 @@ fn keyShape(e: *const engine.Engine, sm: usize, driver: c_int, shape: []u8, pin:
+     const hex = std.fmt.bytesToHex(e.checkpoint_digest, .lower);
+     const draft_hex = std.fmt.bytesToHex(if (e.drafter) |dr| dr.checkpoint_digest else @as([32]u8, @splat(0)), .lower);
+     const tail: []const u8 = if (pin) |f| (if (f) " form factored" else " form classic") else "";
+-    return std.fmt.bufPrint(shape, "sm{d} cuda{d} ranks{d} {s} drafter{d}/{d}/{s} layers{d} l2{d}/{d}/{d}/{d}/{d} warps{d} kda{d} mm{d} bits{d}/{d} kv8{d} pages{d} host{d} roce{d} p2p{s}/{s}/{s} pad{d} pdl{d} dsel{d} wide{d}{s}", .{
++    const tau_bits: u32 = @bitCast(if (set.topk_tau == 0.0) @as(f32, 0.0) else set.topk_tau);
++    const topk_key: u64 = (@as(u64, tau_bits) << 8) | (@as(u64, set.topk_min) << 1) | @intFromBool(set.topk_renorm);
++    return std.fmt.bufPrint(shape, "sm{d} cuda{d} ranks{d} {s} drafter{d}/{d}/{s} layers{d} l2{d}/{d}/{d}/{d}/{d} warps{d} kda{d} mm{d} bits{d}/{d} kv8{d} pages{d} host{d} roce{d} p2p{s}/{s}/{s} pad{d} pdl{d} dsel{d} wide{d} topk{x}{s}", .{
+         sm,                                          driver,                       e.share.world,                          hex[0..],                                   @intFromBool(e.drafter != null),
+         if (e.drafter) |dr| dr.bits else @as(u8, 0), draft_hex[0..],               set.layers,                             @intFromBool(set.l2pf.on),                  @intFromBool(set.l2pf.named),
+         set.l2pf.mb,                                 set.l2pf.ctas,                set.l2pf.pace_gbps,                     e.m.experts.nvfp4.warps,                    @intFromBool(set.kda_wide),
+         @intFromBool(set.tiled),                     set.dense_bits,               set.head_bits,                          @intFromBool(set.kv8),                      @intFromBool(set.pages),
+         set.kv_host,                                 @intFromBool(set.roce_multi), sys.getenv("NCCL_P2P_LEVEL") orelse "", sys.getenv("NCCL_MIN_NCHANNELS") orelse "", sys.getenv("NCCL_MAX_NCHANNELS") orelse "",
+-        @intFromBool(set.kda_pad),                   @intFromBool(e.m.mm.pdl),     @intFromBool(e.m.dsel),                 @intFromBool(set.roce_wide),                tail,
++        @intFromBool(set.kda_pad),                   @intFromBool(e.m.mm.pdl),     @intFromBool(e.m.dsel),                 @intFromBool(set.roce_wide),                topk_key,
++        tail,
+     });
+ }
+ 
+diff --git a/zig/src/families/glm/cuda_moe.zig b/zig/src/families/glm/cuda_moe.zig
+index edde69f..a5c8a68 100644
+--- a/zig/src/families/glm/cuda_moe.zig
++++ b/zig/src/families/glm/cuda_moe.zig
+@@ -42,7 +42,16 @@ pub const Scratch = struct {
+ };
+ 
+ /// The kernels the block runs: the captured Triton set, the grouped NVFP4 experts, the plan, and glm_ops.
+-pub const Kernels = struct { set: glue.Set, experts: *const experts.Kernels, exl3: *const exl3.Kernels, put_slot: cuda.Function, prof: ?*prof_mod.Prof = null };
++pub const Kernels = struct {
++    set: glue.Set,
++    experts: *const experts.Kernels,
++    exl3: *const exl3.Kernels,
++    put_slot: cuda.Function,
++    prof: ?*prof_mod.Prof = null,
++    topk_tau: f32 = 0.0,
++    topk_min: u8 = 6,
++    topk_renorm: bool = true,
++};
+ 
+ /// forward.moe_block: out [rows][dims] fp32 partial; `prompt`: 64-pair items, the prompt kernels, bf16 slot rows.
+ pub fn block(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_stride: usize, rows: usize, prompt: bool, out: u64) !void {
+@@ -57,7 +66,7 @@ pub fn body(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_str
+     const shared_id: i32 = @intCast(l.count);
+     var stamp = prof_mod.span(k.prof, stream, .router);
+     try glue.router(k.set, stream, x, x_stride, l.router, s.mlog, s.router_part, rows, d, l.count);
+-    try glue.select(k.set, stream, s.mlog, l.bias, s.pick, s.wts, rows, l.top_k, l.count, l.scale, l.norm);
++    try glue.selectPruned(k.set, stream, s.mlog, l.bias, s.pick, s.wts, rows, l.top_k, l.count, l.scale, l.norm, k.topk_tau, k.topk_min, k.topk_renorm);
+     stamp.end();
+     stamp = prof_mod.span(k.prof, stream, .experts);
+     defer stamp.end();
+diff --git a/zig/src/families/glm/cuda_prompts.zig b/zig/src/families/glm/cuda_prompts.zig
+index 62d3a3f..c3d3373 100644
+--- a/zig/src/families/glm/cuda_prompts.zig
++++ b/zig/src/families/glm/cuda_prompts.zig
+@@ -39,6 +39,11 @@ pub fn pass(e: anytype, parts: []const engine.Prompt, firsts: []u32, comptime Fo
+     try e.gate(null);
+     var one: [1]Rank = .{.{ .w = &e.w, .st = segs[0].st, .b = &e.bp, .segs = segs[0..parts.len] }};
+     var f: Forward = .{ .d = e.d, .m = &e.m, .stream = e.stream, .ranks = &one, .exchange = e.exchange(), .pieces = &e.pieces, .split = e.settings.split, .ring = e.settings.ring, .kda_wide = e.settings.kda_wide, .taps = if (e.drafter) |dr| dr.taps(true) else null };
++    if (comptime @hasField(Forward, "topk_tau") and @hasField(@TypeOf(e.settings), "topk_tau")) {
++        f.topk_tau = e.settings.topk_tau;
++        f.topk_min = e.settings.topk_min;
++        f.topk_renorm = e.settings.topk_renorm;
++    }
+     // TF_GLM_KV_SHARD: a prompt one rank holds alone attends owner-computed, unpieced (an engine without it: none)
+     if (comptime @hasField(@TypeOf(e.settings), "kv_shard") and @hasDecl(@TypeOf(e.*), "kvCtx")) if (e.settings.kv_shard.on) {
+         f.kv = e.kvCtx();
+diff --git a/zig/src/families/glm/cuda_ranks.zig b/zig/src/families/glm/cuda_ranks.zig
+index c89dd95..0a7a967 100644
+--- a/zig/src/families/glm/cuda_ranks.zig
++++ b/zig/src/families/glm/cuda_ranks.zig
+@@ -32,6 +32,9 @@ pub const Settings = struct {
+     l2pf: l2pf.Options = .{}, // TF_GLM_L2PF and its knobs: a decode window's next weights read into L2 beside it
+     kv_live_half: bool = false, // TF_GLM_KV_LIVE_HALF=1: a keep carries the live KDA half alone (cuda_snapshot_layout.zig)
+     kv_shard: kv_shard.Switches = .{}, // TF_GLM_KV_SHARD and its knobs: each stream's latent rows on one rank
++    topk_tau: f32 = 0.0, // TF_GLM_TOPK_TAU: opt-in tail-expert pruning threshold in [0, 1) (0: off, stock exact)
++    topk_min: u8 = 6, // TF_GLM_TOPK_MIN: minimum routed experts kept per row when pruning is enabled (1..8)
++    topk_renorm: bool = true, // TF_GLM_TOPK_RENORM: renormalize kept routed weights before scaling (0 or 1)
+ 
+     /// The settings `get` gives, blank text as unset; `problem` names a value that is not one of the choices.
+     pub fn read(comptime get: *const fn ([:0]const u8) ?[]const u8, problem: *[]const u8) !Settings {
+@@ -179,6 +182,28 @@ pub const Settings = struct {
+                 return error.BadSetting;
+             }
+         }
++        if (get("TF_GLM_TOPK_TAU")) |v| {
++            const tau = std.fmt.parseFloat(f32, v) catch std.math.nan(f32);
++            if (!std.math.isFinite(tau) or tau < 0.0 or tau >= 1.0) {
++                problem.* = "TF_GLM_TOPK_TAU: float in [0, 1) (0: off)";
++                return error.BadSetting;
++            }
++            s.topk_tau = if (tau == 0.0) 0.0 else tau;
++        }
++        if (get("TF_GLM_TOPK_MIN")) |v| {
++            const km = std.fmt.parseInt(u8, v, 10) catch 0;
++            if (km < 1 or km > 8) {
++                problem.* = "TF_GLM_TOPK_MIN: 1 to 8";
++                return error.BadSetting;
++            }
++            s.topk_min = km;
++        }
++        if (get("TF_GLM_TOPK_RENORM")) |v| {
++            if (std.mem.eql(u8, v, "1")) s.topk_renorm = true else if (std.mem.eql(u8, v, "0")) s.topk_renorm = false else {
++                problem.* = "TF_GLM_TOPK_RENORM: 0 or 1";
++                return error.BadSetting;
++            }
++        }
+         // refused here, before the weights load: the wire's bootstrap meets at rank 0, its kernel comes from the image
+         if (s.roce_multi and (get("TF_TP_MASTER") == null or get("TF_TP_KERNEL_IMAGE") == null)) {
+             problem.* = "TF_GLM_ROCE_MULTI=1 requires TF_TP_MASTER and TF_TP_KERNEL_IMAGE";
+@@ -242,6 +267,8 @@ pub const Fingerprint = extern struct {
+     bits: u32 = 16 << 8 | 16, // TF_GLM_DENSE_BITS << 8 | TF_GLM_HEAD_BITS: every rank's matmuls read the same codes
+     kv_shard: u32 = 0, // TF_GLM_KV_SHARD and _CARRY, _TWINS (kv_shard.Switches.word; 0: off)
+     kv_shard_check: u32 = 0, // TF_GLM_KV_SHARD_CHECK when on (0 off)
++    topk_tau_bits: u32 = 0, // TF_GLM_TOPK_TAU IEEE-754 f32 bits (0: off, stock exact)
++    topk_cfg: u32 = (6 << 1) | 1, // (TF_GLM_TOPK_MIN << 1) | TF_GLM_TOPK_RENORM
+     capacity: u64, // tokens a sequence holds
+     heat_high: f64, // the heat bands in degrees (0 and 0: off): every rank must wait alike
+     heat_low: f64,
+@@ -280,6 +307,8 @@ pub const Fingerprint = extern struct {
+         bits,
+         kv_shard,
+         kv_shard_check,
++        topk_tau_bits,
++        topk_cfg,
+         capacity,
+         heat_high,
+         heat_low,
+@@ -324,6 +353,8 @@ pub const Fingerprint = extern struct {
+             .bits = @as(u32, s.dense_bits) << 8 | s.head_bits,
+             .kv_shard = s.kv_shard.word(),
+             .kv_shard_check = s.kv_shard.checkWord(),
++            .topk_tau_bits = @bitCast(if (s.topk_tau == 0.0) @as(f32, 0.0) else s.topk_tau),
++            .topk_cfg = (@as(u32, s.topk_min) << 1) | @intFromBool(s.topk_renorm),
+             .capacity = capacity,
+             .heat_high = if (s.heat) |b| b.high_c else 0,
+             .heat_low = if (s.heat) |b| b.low_c else 0,
+@@ -370,6 +401,8 @@ pub fn mismatch(all: []const Fingerprint) ?Mismatch {
+             "bits",
+             "kv_shard",
+             "kv_shard_check",
++            "topk_tau_bits",
++            "topk_cfg",
+             "capacity",
+             "heat_high",
+             "heat_low",
+@@ -498,6 +531,8 @@ fn explain(f: Fingerprint.Field) []const u8 {
+         .bits => "TF_GLM_DENSE_BITS or TF_GLM_HEAD_BITS",
+         .kv_shard => "TF_GLM_KV_SHARD, TF_GLM_KV_SHARD_CARRY or TF_GLM_KV_SHARD_TWINS",
+         .kv_shard_check => "TF_GLM_KV_SHARD_CHECK",
++        .topk_tau_bits => "TF_GLM_TOPK_TAU",
++        .topk_cfg => "TF_GLM_TOPK_MIN or TF_GLM_TOPK_RENORM",
+         .capacity => "the sequence capacity (the context)",
+         .heat_high => "TF_HEAT_HIGH",
+         .heat_low => "TF_HEAT_LOW",
+diff --git a/zig/src/families/glm/cuda_ranks_test.zig b/zig/src/families/glm/cuda_ranks_test.zig
+index 3b9e412..a93ca8b 100644
+--- a/zig/src/families/glm/cuda_ranks_test.zig
++++ b/zig/src/families/glm/cuda_ranks_test.zig
+@@ -79,6 +79,72 @@ test "fingerprints: agreeing ranks pass; the first differing field and rank are
+     try std.testing.expectEqual(Mismatch{ .field = .vision, .rank = 1 }, mismatch(&all).?);
+     all[1] = Fingerprint.of(2, 1, .{ .dense_bits = 4 }, 8192, true, h0, h0, hashBytes("/hub/snapshots/423acf37")); // packed on rank 1 only
+     try std.testing.expectEqual(Mismatch{ .field = .bits, .rank = 1 }, mismatch(&all).?);
++    all[1] = Fingerprint.of(2, 1, .{ .topk_tau = 0.08 }, 8192, true, h0, h0, hashBytes("/hub/snapshots/423acf37"));
++    try std.testing.expectEqual(Mismatch{ .field = .topk_tau_bits, .rank = 1 }, mismatch(&all).?);
++    all[1] = Fingerprint.of(2, 1, .{ .topk_min = 5 }, 8192, true, h0, h0, hashBytes("/hub/snapshots/423acf37"));
++    try std.testing.expectEqual(Mismatch{ .field = .topk_cfg, .rank = 1 }, mismatch(&all).?);
++}
++
++test "TF_GLM_TOPK_TAU, _MIN, _RENORM: off by default, bounded parsing, refusals and rank agreement" {
++    const Env = struct {
++        fn empty(_: [:0]const u8) ?[]const u8 {
++            return null;
++        }
++        fn valid(k: [:0]const u8) ?[]const u8 {
++            if (std.mem.eql(u8, k, "TF_GLM_TOPK_TAU")) return "0.08";
++            if (std.mem.eql(u8, k, "TF_GLM_TOPK_MIN")) return "5";
++            if (std.mem.eql(u8, k, "TF_GLM_TOPK_RENORM")) return "0";
++            return null;
++        }
++        fn neg_zero(k: [:0]const u8) ?[]const u8 {
++            return if (std.mem.eql(u8, k, "TF_GLM_TOPK_TAU")) "-0.0" else null;
++        }
++        fn tau_one(k: [:0]const u8) ?[]const u8 {
++            return if (std.mem.eql(u8, k, "TF_GLM_TOPK_TAU")) "1.0" else null;
++        }
++        fn tau_neg(k: [:0]const u8) ?[]const u8 {
++            return if (std.mem.eql(u8, k, "TF_GLM_TOPK_TAU")) "-0.05" else null;
++        }
++        fn tau_nan(k: [:0]const u8) ?[]const u8 {
++            return if (std.mem.eql(u8, k, "TF_GLM_TOPK_TAU")) "nan" else null;
++        }
++        fn min_zero(k: [:0]const u8) ?[]const u8 {
++            return if (std.mem.eql(u8, k, "TF_GLM_TOPK_MIN")) "0" else null;
++        }
++        fn min_nine(k: [:0]const u8) ?[]const u8 {
++            return if (std.mem.eql(u8, k, "TF_GLM_TOPK_MIN")) "9" else null;
++        }
++        fn bad_renorm(k: [:0]const u8) ?[]const u8 {
++            return if (std.mem.eql(u8, k, "TF_GLM_TOPK_RENORM")) "yes" else null;
++        }
++    };
++    var problem: []const u8 = "";
++    const def = try Settings.read(&Env.empty, &problem);
++    try std.testing.expectEqual(@as(f32, 0.0), def.topk_tau);
++    try std.testing.expectEqual(@as(u8, 6), def.topk_min);
++    try std.testing.expect(def.topk_renorm);
++
++    const nz = try Settings.read(&Env.neg_zero, &problem);
++    try std.testing.expectEqual(@as(u32, 0), Fingerprint.of(2, 0, nz, 8192, true, @splat(0), @splat(0), hashBytes("/c")).topk_tau_bits);
++
++    const on = try Settings.read(&Env.valid, &problem);
++    try std.testing.expectApproxEqAbs(@as(f32, 0.08), on.topk_tau, 1e-7);
++    try std.testing.expectEqual(@as(u8, 5), on.topk_min);
++    try std.testing.expect(!on.topk_renorm);
++    const f_on = Fingerprint.of(2, 0, on, 8192, true, @splat(0), @splat(0), hashBytes("/c"));
++    try std.testing.expectEqual(@as(u32, @bitCast(@as(f32, 0.08))), f_on.topk_tau_bits);
++    try std.testing.expectEqual(@as(u32, 5 << 1), f_on.topk_cfg);
++
++    inline for (.{ &Env.tau_one, &Env.tau_neg, &Env.tau_nan }) |g| {
++        try std.testing.expectError(error.BadSetting, Settings.read(g, &problem));
++        try std.testing.expectEqualStrings("TF_GLM_TOPK_TAU: float in [0, 1) (0: off)", problem);
++    }
++    inline for (.{ &Env.min_zero, &Env.min_nine }) |g| {
++        try std.testing.expectError(error.BadSetting, Settings.read(g, &problem));
++        try std.testing.expectEqualStrings("TF_GLM_TOPK_MIN: 1 to 8", problem);
++    }
++    try std.testing.expectError(error.BadSetting, Settings.read(&Env.bad_renorm, &problem));
++    try std.testing.expectEqualStrings("TF_GLM_TOPK_RENORM: 0 or 1", problem);
+ }
+ 
+ /// A world seen from `rank`: a group that sends to or receives from a rank it cannot reach fails at its end.
+@@ -190,7 +256,7 @@ test "every media limit is part of the ranks' agreement" {
+ test "every scheduling and identity field that differs stops the ranks" {
+     const zero = Fingerprint.of(2, 0, .{}, 8192, true, @splat(0), @splat(0), hashBytes("/same"));
+     const one = Fingerprint.of(2, 1, .{}, 8192, true, @splat(0), @splat(0), hashBytes("/same"));
+-    inline for (.{ "layout", "world", "rank", "pages", "split", "kda_wide", "kda_pad", "kv_live_half", "pieces", "solo", "pair", "layers", "mtp", "mtp_body", "vision", "video_tokens", "max_images", "max_videos", "max_frames", "roce_multi", "roce_wide", "kv_host", "capacity", "heat_high", "heat_low", "kv_host_gib" }) |name| {
++    inline for (.{ "layout", "world", "rank", "pages", "split", "kda_wide", "kda_pad", "kv_live_half", "pieces", "solo", "pair", "layers", "mtp", "mtp_body", "vision", "video_tokens", "max_images", "max_videos", "max_frames", "roce_multi", "roce_wide", "kv_host", "topk_tau_bits", "topk_cfg", "capacity", "heat_high", "heat_low", "kv_host_gib" }) |name| {
+         var all = [_]Fingerprint{ zero, one };
+         @field(all[1], name) += 1;
+         try std.testing.expectEqual(@field(Fingerprint.Field, name), mismatch(&all).?.field);
+-- 
+2.43.0
+

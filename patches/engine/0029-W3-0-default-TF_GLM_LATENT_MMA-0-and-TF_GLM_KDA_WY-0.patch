@@ -1,0 +1,134 @@
+From a8d28cafbe7cbb3ef4fdd8f298cf4488c8f069d7 Mon Sep 17 00:00:00 2001
+From: aleka07 <alikhan.amirkhan@gmail.com>
+Date: Sat, 5 Dec 2026 04:12:49 +0500
+Subject: [PATCH 29/34] W3-0: default TF_GLM_LATENT_MMA=0 and TF_GLM_KDA_WY=0
+ for strict bit-exact default
+
+---
+ zig/src/families/glm/cuda_forward.zig    |  4 ++--
+ zig/src/families/glm/cuda_glue.zig       |  4 ++--
+ zig/src/families/glm/cuda_ranks.zig      |  8 ++++----
+ zig/src/families/glm/cuda_ranks_test.zig | 12 ++++++------
+ 4 files changed, 14 insertions(+), 14 deletions(-)
+
+diff --git a/zig/src/families/glm/cuda_forward.zig b/zig/src/families/glm/cuda_forward.zig
+index 6e07d24..d076f83 100644
+--- a/zig/src/families/glm/cuda_forward.zig
++++ b/zig/src/families/glm/cuda_forward.zig
+@@ -164,10 +164,10 @@ pub const Forward = struct {
+     topk_min: u8 = 6, // TF_GLM_TOPK_MIN: minimum routed experts kept per row when pruning is enabled
+     topk_renorm: bool = true, // TF_GLM_TOPK_RENORM: renormalize kept routed weights before scaling
+     mla_fused: bool = true, // TF_GLM_MLA_FUSED: bit-exact pipelined non-split-K FP8 paged MLA prefill
+-    latent_mma: bool = true, // TF_GLM_LATENT_MMA: batched BF16 MMA absorb_q/expand_v on prompt
++    latent_mma: bool = false, // TF_GLM_LATENT_MMA: opt-in batched BF16 MMA absorb_q/expand_v on prompt (default off: bit-exact)
+     exl3_bf16_slots: bool = false, // TF_GLM_EXL3_BF16_SLOTS: EXL3 BF16 prompt slots + FP32 shared combine
+     w8a8: bool = false, // TF_GLM_W8A8: opt-in W8A8 INT8-IMMA prompt GEMMs for q8 linears
+-    kda_wy: bool = true, // TF_GLM_KDA_WY: L7b chunkwise WY KDA prefill (1: on, 0: stock prep/step/out)
++    kda_wy: bool = false, // TF_GLM_KDA_WY: opt-in L7b chunkwise WY KDA prefill (default off: bit-exact)
+ 
+     /// TF_GLM_L2PF on this forward: a decode window of this process's one rank (a prompt chunk reads at full rate).
+     pub fn prefetch(f: *const Forward) ?*const l2pf_mod.L2pf {
+diff --git a/zig/src/families/glm/cuda_glue.zig b/zig/src/families/glm/cuda_glue.zig
+index b1a2be5..a57a681 100644
+--- a/zig/src/families/glm/cuda_glue.zig
++++ b/zig/src/families/glm/cuda_glue.zig
+@@ -14,8 +14,8 @@ pub const Set = struct {
+     packs: ?*const mm_mod.Packed = null,
+     prompt: bool = false,
+     mla_fused: bool = true,
+-    latent_mma: bool = true,
+-    kda_wy: bool = true,
++    latent_mma: bool = false,
++    kda_wy: bool = false,
+     w8a8: ?mm_mod.W8a8Scratch = null,
+     linear: cuda.qlinear.Linear = .{},
+     copy_rows: ?cuda.Function = null,
+diff --git a/zig/src/families/glm/cuda_ranks.zig b/zig/src/families/glm/cuda_ranks.zig
+index d0a6b9b..3243b68 100644
+--- a/zig/src/families/glm/cuda_ranks.zig
++++ b/zig/src/families/glm/cuda_ranks.zig
+@@ -36,10 +36,10 @@ pub const Settings = struct {
+     topk_min: u8 = 6, // TF_GLM_TOPK_MIN: minimum routed experts kept per row when pruning is enabled (1..8)
+     topk_renorm: bool = true, // TF_GLM_TOPK_RENORM: renormalize kept routed weights before scaling (0 or 1)
+     mla_fused: bool = true, // TF_GLM_MLA_FUSED: 1 (bit-exact pipelined non-split-K FP8 paged MLA prefill) or 0
+-    latent_mma: bool = true, // TF_GLM_LATENT_MMA: 1 (batched BF16 MMA absorb_q/expand_v on prompt) or 0
++    latent_mma: bool = false, // TF_GLM_LATENT_MMA: 1 (opt-in batched BF16 MMA absorb_q/expand_v on prompt) or 0 (default off: bit-exact)
+     exl3_bf16_slots: bool = false, // TF_GLM_EXL3_BF16_SLOTS: 1 (L3a-2A+ BF16 prompt slots + FP32 shared combine) or 0 (default off)
+     w8a8: bool = false, // TF_GLM_W8A8: 1 (L7a W8A8 INT8-IMMA prompt GEMMs for q8 linears) or 0 (default off)
+-    kda_wy: bool = true, // TF_GLM_KDA_WY: 1 (L7b chunkwise WY KDA prefill) or 0 (stock prep/step/out)
++    kda_wy: bool = false, // TF_GLM_KDA_WY: 1 (opt-in L7b chunkwise WY KDA prefill) or 0 (default off: bit-exact)
+ 
+     /// The settings `get` gives, blank text as unset; `problem` names a value that is not one of the choices.
+     pub fn read(comptime get: *const fn ([:0]const u8) ?[]const u8, problem: *[]const u8) !Settings {
+@@ -309,10 +309,10 @@ pub const Fingerprint = extern struct {
+     topk_tau_bits: u32 = 0, // TF_GLM_TOPK_TAU IEEE-754 f32 bits (0: off, stock exact)
+     topk_cfg: u32 = (6 << 1) | 1, // (TF_GLM_TOPK_MIN << 1) | TF_GLM_TOPK_RENORM
+     mla_fused: u32 = 1, // TF_GLM_MLA_FUSED: 1 (bit-exact pipelined non-split-K FP8 paged MLA prefill) or 0
+-    latent_mma: u32 = 1, // TF_GLM_LATENT_MMA: 1 (batched BF16 MMA absorb_q/expand_v on prompt) or 0
++    latent_mma: u32 = 0, // TF_GLM_LATENT_MMA: 1 (opt-in batched BF16 MMA absorb_q/expand_v on prompt) or 0 (default off)
+     exl3_bf16_slots: u32 = 0, // TF_GLM_EXL3_BF16_SLOTS: 1 (EXL3 BF16 prompt slots + FP32 shared combine) or 0
+     w8a8: u32 = 0, // TF_GLM_W8A8: 1 (W8A8 INT8-IMMA prompt GEMMs for q8 linears) or 0
+-    kda_wy: u32 = 1, // TF_GLM_KDA_WY: 1 (L7b chunkwise WY KDA prefill) or 0 (stock)
++    kda_wy: u32 = 0, // TF_GLM_KDA_WY: 1 (opt-in L7b chunkwise WY KDA prefill) or 0 (default off)
+     capacity: u64, // tokens a sequence holds
+     heat_high: f64, // the heat bands in degrees (0 and 0: off): every rank must wait alike
+     heat_low: f64,
+diff --git a/zig/src/families/glm/cuda_ranks_test.zig b/zig/src/families/glm/cuda_ranks_test.zig
+index 2c72e8b..83ae172 100644
+--- a/zig/src/families/glm/cuda_ranks_test.zig
++++ b/zig/src/families/glm/cuda_ranks_test.zig
+@@ -85,13 +85,13 @@ test "fingerprints: agreeing ranks pass; the first differing field and rank are
+     try std.testing.expectEqual(Mismatch{ .field = .topk_cfg, .rank = 1 }, mismatch(&all).?);
+     all[1] = Fingerprint.of(2, 1, .{ .mla_fused = false }, 8192, true, h0, h0, hashBytes("/hub/snapshots/423acf37"));
+     try std.testing.expectEqual(Mismatch{ .field = .mla_fused, .rank = 1 }, mismatch(&all).?);
+-    all[1] = Fingerprint.of(2, 1, .{ .latent_mma = false }, 8192, true, h0, h0, hashBytes("/hub/snapshots/423acf37"));
++    all[1] = Fingerprint.of(2, 1, .{ .latent_mma = true }, 8192, true, h0, h0, hashBytes("/hub/snapshots/423acf37"));
+     try std.testing.expectEqual(Mismatch{ .field = .latent_mma, .rank = 1 }, mismatch(&all).?);
+     all[1] = Fingerprint.of(2, 1, .{ .exl3_bf16_slots = true }, 8192, true, h0, h0, hashBytes("/hub/snapshots/423acf37"));
+     try std.testing.expectEqual(Mismatch{ .field = .exl3_bf16_slots, .rank = 1 }, mismatch(&all).?);
+     all[1] = Fingerprint.of(2, 1, .{ .w8a8 = true }, 8192, true, h0, h0, hashBytes("/hub/snapshots/423acf37"));
+     try std.testing.expectEqual(Mismatch{ .field = .w8a8, .rank = 1 }, mismatch(&all).?);
+-    all[1] = Fingerprint.of(2, 1, .{ .kda_wy = false }, 8192, true, h0, h0, hashBytes("/hub/snapshots/423acf37"));
++    all[1] = Fingerprint.of(2, 1, .{ .kda_wy = true }, 8192, true, h0, h0, hashBytes("/hub/snapshots/423acf37"));
+     try std.testing.expectEqual(Mismatch{ .field = .kda_wy, .rank = 1 }, mismatch(&all).?);
+ }
+ 
+@@ -180,7 +180,7 @@ test "TF_GLM_MLA_FUSED: on by default, 0 or 1, bad value refused" {
+     try std.testing.expectEqualStrings("TF_GLM_MLA_FUSED: 0 or 1", problem);
+ }
+ 
+-test "TF_GLM_LATENT_MMA: on by default, 0 or 1, bad value refused" {
++test "TF_GLM_LATENT_MMA: off by default, 0 or 1, bad value refused" {
+     const Env = struct {
+         fn empty(_: [:0]const u8) ?[]const u8 {
+             return null;
+@@ -196,7 +196,7 @@ test "TF_GLM_LATENT_MMA: on by default, 0 or 1, bad value refused" {
+         }
+     };
+     var problem: []const u8 = "";
+-    try std.testing.expect((try Settings.read(&Env.empty, &problem)).latent_mma);
++    try std.testing.expect(!(try Settings.read(&Env.empty, &problem)).latent_mma);
+     try std.testing.expect(!(try Settings.read(&Env.off, &problem)).latent_mma);
+     try std.testing.expect((try Settings.read(&Env.on, &problem)).latent_mma);
+     try std.testing.expectError(error.BadSetting, Settings.read(&Env.bad_v, &problem));
+@@ -256,7 +256,7 @@ test "TF_GLM_W8A8: off by default, 0 or 1, requires TF_GLM_MM=1, bad value refus
+     try std.testing.expectEqualStrings("TF_GLM_W8A8=1 requires TF_GLM_MM=1", problem);
+ }
+ 
+-test "TF_GLM_KDA_WY: on by default, 0 or 1, bad value refused" {
++test "TF_GLM_KDA_WY: off by default, 0 or 1, bad value refused" {
+     const Env = struct {
+         fn empty(_: [:0]const u8) ?[]const u8 {
+             return null;
+@@ -272,7 +272,7 @@ test "TF_GLM_KDA_WY: on by default, 0 or 1, bad value refused" {
+         }
+     };
+     var problem: []const u8 = "";
+-    try std.testing.expect((try Settings.read(&Env.empty, &problem)).kda_wy);
++    try std.testing.expect(!(try Settings.read(&Env.empty, &problem)).kda_wy);
+     try std.testing.expect(!(try Settings.read(&Env.off, &problem)).kda_wy);
+     try std.testing.expect((try Settings.read(&Env.on, &problem)).kda_wy);
+     try std.testing.expectError(error.BadSetting, Settings.read(&Env.bad_v, &problem));
+-- 
+2.43.0
+

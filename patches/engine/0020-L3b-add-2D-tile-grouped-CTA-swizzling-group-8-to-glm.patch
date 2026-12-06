@@ -1,0 +1,106 @@
+From d5f385c5cc90e331385715358e7c8bc9380421df Mon Sep 17 00:00:00 2001
+From: aleka07 <alikhan.amirkhan@gmail.com>
+Date: Sat, 5 Dec 2026 01:59:44 +0500
+Subject: [PATCH 20/34] L3b: add 2D tile-grouped CTA swizzling (group=8) to
+ glm_mm{4,6,8}_128
+
+---
+ zig/kernels/cuda/glm_mm.cu       | 17 ++++++++++---
+ zig/src/families/glm/cuda_mm.zig | 42 ++++++++++++++++++++++++++++++++
+ 2 files changed, 55 insertions(+), 4 deletions(-)
+
+diff --git a/zig/kernels/cuda/glm_mm.cu b/zig/kernels/cuda/glm_mm.cu
+index e082485..ba85e9a 100644
+--- a/zig/kernels/cuda/glm_mm.cu
++++ b/zig/kernels/cuda/glm_mm.cu
+@@ -85,8 +85,9 @@ struct Tile {
+     static constexpr int SMEM = STAGES * STAGE;
+ };
+ 
+-// ROWS_FIRST: row blocks fastest, so the blocks reading one weight tile run together and share it in L2 (prompts)
+-template <int BITS, int BM, int WM, int STAGES, bool ROWS_FIRST = false>
++// ROWS_FIRST: row blocks fastest, so the blocks reading one weight tile run together and share it in L2 (prompts).
++// SWIZZLE: 2D tile-grouped CTA swizzle (group=8) over (row_blocks, cols) per K slice for packed prompt dispatches.
++template <int BITS, int BM, int WM, int STAGES, bool ROWS_FIRST = false, bool SWIZZLE = false>
+ __device__ __forceinline__ void mm_kernel(const __nv_bfloat16* __restrict__ x, long long ldx,
+         const uint32_t* __restrict__ w, const __half* __restrict__ s, void* __restrict__ out, float* __restrict__ part,
+         int f32, int M, int N, int K, int SK) {
+@@ -95,7 +96,15 @@ __device__ __forceinline__ void mm_kernel(const __nv_bfloat16* __restrict__ x, l
+     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+     const int wm = warp / T::WN, wn = warp % T::WN;
+     const int KG = K >> 6, per = KG / SK, N8 = N >> 3;
+-    const int n0 = (ROWS_FIRST ? blockIdx.y : blockIdx.x) * T::BN, m0 = (ROWS_FIRST ? blockIdx.x : blockIdx.y) * BM;
++    int m0, n0;
++    if constexpr (SWIZZLE) {
++        const int2 tile = tile_of((int)blockIdx.y * (int)gridDim.x + (int)blockIdx.x, M, N, BM, T::BN, 8);
++        m0 = tile.x;
++        n0 = tile.y;
++    } else {
++        n0 = (ROWS_FIRST ? blockIdx.y : blockIdx.x) * T::BN;
++        m0 = (ROWS_FIRST ? blockIdx.x : blockIdx.y) * BM;
++    }
+     const int slice = blockIdx.z, g0 = slice * per;
+     const int t0 = n0 >> 3;                                   // the block's first column tile
+     auto stage = [&](int st) { return buf + st * T::STAGE; };
+@@ -243,7 +252,7 @@ extern "C" __global__ void glm_mm_reduce(const float* __restrict__ part, void* _
+         int f32, int M, int N, int K, int SK) { mm_kernel<B, 64, 2, 3>(x, ldx, w, s, out, part, f32, M, N, K, SK); }     \
+     extern "C" __global__ void __launch_bounds__(256) glm_mm##B##_128(const __nv_bfloat16* __restrict__ x, long long ldx, \
+         const uint32_t* __restrict__ w, const __half* __restrict__ s, void* __restrict__ out, float* __restrict__ part, \
+-        int f32, int M, int N, int K, int SK) { mm_kernel<B, 128, 2, 3>(x, ldx, w, s, out, part, f32, M, N, K, SK); }
++        int f32, int M, int N, int K, int SK) { mm_kernel<B, 128, 2, 3, false, (B != 16)>(x, ldx, w, s, out, part, f32, M, N, K, SK); }
+ // prompts: 128-row blocks, row blocks fastest (one slice: a prompt's rows fill the GPU)
+ extern "C" __global__ void __launch_bounds__(256) glm_mm16_rows(const __nv_bfloat16* __restrict__ x, long long ldx,
+     const uint32_t* __restrict__ w, const __half* __restrict__ s, void* __restrict__ out, float* __restrict__ part,
+diff --git a/zig/src/families/glm/cuda_mm.zig b/zig/src/families/glm/cuda_mm.zig
+index d1f8dfe..3947498 100644
+--- a/zig/src/families/glm/cuda_mm.zig
++++ b/zig/src/families/glm/cuda_mm.zig
+@@ -174,3 +174,45 @@ test "K slices as the shapes take them" {
+     try std.testing.expectEqual(@as(usize, 1), splitK(12288, 4096)); // 192 column tiles already
+     try std.testing.expectEqual(@as(usize, 4), splitK(4096, 2048)); // 64 tiles, 32 groups: 4 slices of 8
+ }
++
++/// Host mirror of qmm_frag::tile_of (common/qmm_frag.cuh:101) used by glm_mm{4,6,8}_128 2D CTA swizzling.
++pub fn swizzleTileOf(b: usize, m: usize, n: usize, bm: usize, bn: usize, group: usize) [2]usize {
++    const rows_t = (m + bm - 1) / bm;
++    const cols_t = (n + bn - 1) / bn;
++    const band = group * cols_t;
++    const first = (b / band) * group;
++    const in_band = b % band;
++    const height = @min(group, rows_t - first);
++    return .{ (first + in_band % height) * bm, (in_band / height) * bn };
++}
++
++test "2D CTA swizzle tile_of is a total bijection over live rectangle including ragged M and N" {
++    const gpa = std.testing.allocator;
++    const bm: usize = 128;
++    const bn: usize = 64;
++    const group: usize = 8;
++    for ([_]usize{ 1, 127, 128, 129, 683, 2048, 4096, 4224 }) |m| {
++        const rows_t = (m + bm - 1) / bm;
++        for ([_]usize{ 8, 64, 448, 4096, 12576, 12608 }) |n| {
++            const cols_t = (n + bn - 1) / bn;
++            const total = rows_t * cols_t;
++            const seen = try gpa.alloc(u8, total);
++            defer gpa.free(seen);
++            @memset(seen, 0);
++            for (0..rows_t) |by| {
++                for (0..cols_t) |bx| {
++                    const linear = by * cols_t + bx;
++                    const pos = swizzleTileOf(linear, m, n, bm, bn, group);
++                    try std.testing.expectEqual(@as(usize, 0), pos[0] % bm);
++                    try std.testing.expectEqual(@as(usize, 0), pos[1] % bn);
++                    const mt = pos[0] / bm;
++                    const nt = pos[1] / bn;
++                    try std.testing.expect(mt < rows_t);
++                    try std.testing.expect(nt < cols_t);
++                    seen[mt * cols_t + nt] += 1;
++                }
++            }
++            for (seen) |c| try std.testing.expectEqual(@as(u8, 1), c);
++        }
++    }
++}
+-- 
+2.43.0
+

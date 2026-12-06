@@ -1,0 +1,518 @@
+From 9ed9a01f39ad0b7a593a01200b537368175a4a04 Mon Sep 17 00:00:00 2001
+From: aleka07 <alikhan.amirkhan@gmail.com>
+Date: Sat, 5 Dec 2026 04:51:38 +0500
+Subject: [PATCH 32/34] W3-3 (L7b-Exact): bit-exact single-kernel fused serial
+ KDA prefill (-58 ms/34L at M=4096)
+
+---
+ zig/kernels/cuda/common/kda_fused_exact.cuh | 231 ++++++++++++++++++++
+ zig/kernels/cuda/glm_kda.cu                 |  25 +++
+ zig/src/cuda/kda.zig                        |  28 +++
+ zig/src/cuda/kda_test.zig                   |  21 +-
+ zig/src/families/glm/cuda_kda_block.zig     |  14 +-
+ zig/src/families/glm/cuda_kda_tp3_test.zig  |  35 ++-
+ zig/src/families/glm/cuda_shared.zig        |   4 +-
+ 7 files changed, 341 insertions(+), 17 deletions(-)
+ create mode 100644 zig/kernels/cuda/common/kda_fused_exact.cuh
+
+diff --git a/zig/kernels/cuda/common/kda_fused_exact.cuh b/zig/kernels/cuda/common/kda_fused_exact.cuh
+new file mode 100644
+index 0000000..7c861ec
+--- /dev/null
++++ b/zig/kernels/cuda/common/kda_fused_exact.cuh
+@@ -0,0 +1,231 @@
++// W3-3 (L7b-Exact): Bit-Exact (memcmp == 0) Single-Kernel Fused Serial KDA Prefill.
++// Compiled in glm_kda.cu with -O3 --fmad=false.
++// Grid: (H, 1, 1), Block: (1024, 1, 1), static smem = 45,888 B (< 48 KB), 0 spills.
++// Eliminates all intermediate global buffers (q_out, k_save, v_save, g_save, b_save, y_out: 269 MB/L at M=4096)
++// and reads P once per row via a 3-row carry buffer while preserving exact prep+step+out arithmetic bit-for-bit.
++// Leaves P (for convShift) and state_in untouched; zero const __restrict__ on producer-written buffers.
++#pragma once
++
++#include <cuda_bf16.h>
++#include <cuda_runtime.h>
++#include <stdint.h>
++
++namespace glm_kda_exact {
++
++constexpr int FUSED_TR = 16;
++constexpr int FUSED_SMEM_BYTES = 6144 + 512 + 2304 + FUSED_TR * 4 + FUSED_TR * 2304; // 45,888 B
++
++template <int TR>
++__device__ __forceinline__ void fused_prefill_body(
++        int H, const __nv_bfloat16* P, int p_stride, int b_off,
++        const __nv_bfloat16* A, int a_stride, const __nv_bfloat16* G, int g_stride,
++        const __nv_bfloat16* cs, const float* cw,
++        const float* state_in, const float* a_log, const float* dt_bias,
++        const __nv_bfloat16* norm_w, float eps, float lower, int rows,
++        __nv_bfloat16* out, float* state_out, unsigned char* smem_base) {
++    static_assert(TR >= TAPS - 1, "TR must be >= TAPS - 1 so p_prev shifts purely from p_tile");
++    constexpr int NT = 1024;
++    const int C = 3 * H * DK;
++    const int h = blockIdx.x;
++    const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
++
++    float* cw_sh = reinterpret_cast<float*>(smem_base);                              // 6,144 B
++    float* dt_sh = cw_sh + 3 * DK * TAPS;                                            //   512 B
++    __nv_bfloat16* p_prev = reinterpret_cast<__nv_bfloat16*>(dt_sh + DK);            // 2,304 B
++    float* bt = reinterpret_cast<float*>(p_prev + (TAPS - 1) * 3 * DK);              //    64 B
++    float* qt = bt + TR;                                                             // 8,192 B
++    float* kt = qt + TR * DK;                                                        // 8,192 B
++    float* vt = kt + TR * DK;                                                        // 8,192 B
++    unsigned char* ubase = reinterpret_cast<unsigned char*>(vt + TR * DV);
++    __nv_bfloat16* p_tile = reinterpret_cast<__nv_bfloat16*>(ubase);                 // 12,288 B
++    float* gt = reinterpret_cast<float*>(ubase);                                     //  8,192 B
++    __nv_bfloat16* ys = reinterpret_cast<__nv_bfloat16*>(gt + TR * DK);              //  4,096 B
++
++    const bool p_aligned = ((p_stride & 7) == 0) && (((uintptr_t)P & 15) == 0);
++    const bool a_aligned = ((a_stride & 3) == 0) && (((uintptr_t)A & 7) == 0);
++    const bool g_aligned = ((g_stride & 3) == 0) && (((uintptr_t)G & 7) == 0);
++    const bool o_aligned = (((uintptr_t)out & 7) == 0);
++
++    for (int idx = t; idx < 3 * DK * TAPS; idx += NT) {
++        const int ch = idx / TAPS, tap = idx % TAPS;
++        const int c = (ch / DK) * H * DK + h * DK + (ch % DK);
++        cw_sh[idx] = cw[(size_t)c * TAPS + tap];
++    }
++    if (t < DK) dt_sh[t] = dt_bias[h * DK + t];
++    for (int idx = t; idx < (TAPS - 1) * 3 * DK; idx += NT) {
++        const int row = idx / (3 * DK), ch = idx % (3 * DK);
++        const int c = (ch / DK) * H * DK + h * DK + (ch % DK);
++        p_prev[idx] = cs[(size_t)row * C + c];
++    }
++    float nw[4];
++#pragma unroll
++    for (int i = 0; i < 4; ++i) nw[i] = __bfloat162float(norm_w[lane * 4 + i]);
++
++    float s[4][4];
++    const size_t sbase = (size_t)h * DV * DK;
++#pragma unroll
++    for (int j = 0; j < 4; ++j)
++#pragma unroll
++        for (int i = 0; i < 4; ++i) s[j][i] = state_in[sbase + (size_t)(warp * 4 + j) * DK + lane * 4 + i];
++
++    const float decay_rate = expf(a_log[h]);
++
++    for (int r0 = 0; r0 < rows; r0 += TR) {
++        const int n = rows - r0 < TR ? rows - r0 : TR;
++        __syncthreads();
++
++        // Phase A: Load n rows of P (q|k|v for head h) into p_tile + load beta into bt
++        if (p_aligned) {
++            for (int idx = t; idx < n * 48; idx += NT) {
++                const int rr = idx / 48;
++                const int seg = (idx % 48) / 16;
++                const int v8 = (idx % 48) % 16;
++                const int c = seg * H * DK + h * DK + v8 * 8;
++                *reinterpret_cast<uint4*>(p_tile + (rr * 3 + seg) * DK + v8 * 8) =
++                    *reinterpret_cast<const uint4*>(P + (size_t)(r0 + rr) * p_stride + c);
++            }
++        } else {
++            for (int idx = t; idx < n * 3 * DK; idx += NT) {
++                const int rr = idx / (3 * DK), ch = idx % (3 * DK);
++                const int c = (ch / DK) * H * DK + h * DK + (ch % DK);
++                p_tile[idx] = P[(size_t)(r0 + rr) * p_stride + c];
++            }
++        }
++        if (t < n) bt[t] = bf(sigmoidf_(__bfloat162float(P[(size_t)(r0 + t) * p_stride + b_off + h])));
++        __syncthreads();
++
++        // Phase B: 4-tap conv + SiLU + bf() into qt, kt, vt
++        for (int idx = t; idx < n * 3 * DK; idx += NT) {
++            const int rr = idx / (3 * DK), ch = idx % (3 * DK);
++            const float* cwp = cw_sh + ch * TAPS;
++            float acc = 0.0f;
++#pragma unroll
++            for (int tap = 0; tap < TAPS; ++tap) {
++                const int at = rr + tap;
++                const __nv_bfloat16 xb = at < (TAPS - 1)
++                    ? p_prev[at * (3 * DK) + ch]
++                    : p_tile[(at - (TAPS - 1)) * (3 * DK) + ch];
++                acc = acc + cwp[tap] * __bfloat162float(xb);
++            }
++            const float act = bf(acc / (1.0f + expf(-acc)));
++            if (ch < DK) qt[rr * DK + ch] = act;
++            else if (ch < 2 * DK) kt[rr * DK + (ch - DK)] = act;
++            else vt[rr * DV + (ch - 2 * DK)] = act;
++        }
++        __syncthreads();
++
++        // Carry last (TAPS - 1) rows into p_prev before reusing p_tile union for gt + ys
++        if (r0 + n < rows) {
++            for (int idx = t; idx < (TAPS - 1) * 48; idx += NT) {
++                const int j = idx / 48, v = idx % 48;
++                reinterpret_cast<uint4*>(p_prev)[j * 48 + v] =
++                    reinterpret_cast<const uint4*>(p_tile)[(n + j - (TAPS - 1)) * 48 + v];
++            }
++            __syncthreads();
++        }
++
++        // Phase C: Compute per-channel decay gt from A + dt_bias and L2-normalize qt & kt in parallel
++        if (a_aligned) {
++            for (int idx = t; idx < n * 32; idx += NT) {
++                const int rr = idx >> 5, v4 = idx & 31;
++                const uint2 au = *reinterpret_cast<const uint2*>(A + (size_t)(r0 + rr) * a_stride + h * DK + v4 * 4);
++                const __nv_bfloat16* ap = reinterpret_cast<const __nv_bfloat16*>(&au);
++                const float* dp = dt_sh + v4 * 4;
++                float gv[4];
++#pragma unroll
++                for (int i = 0; i < 4; ++i)
++                    gv[i] = expf(lower * sigmoidf_(decay_rate * (__bfloat162float(ap[i]) + dp[i])));
++                reinterpret_cast<float4*>(gt + rr * DK)[v4] = make_float4(gv[0], gv[1], gv[2], gv[3]);
++            }
++        } else {
++            for (int idx = t; idx < n * DK; idx += NT) {
++                const int rr = idx / DK, i = idx % DK;
++                const float a = __bfloat162float(A[(size_t)(r0 + rr) * a_stride + h * DK + i]) + dt_sh[i];
++                gt[rr * DK + i] = expf(lower * sigmoidf_(decay_rate * a));
++            }
++        }
++        for (int widx = warp; widx < 2 * n; widx += 32) {
++            const bool is_q = (widx < n);
++            const int rr = is_q ? widx : (widx - n);
++            float* x = (is_q ? qt : kt) + rr * DK;
++            float v4[4], ss = 0.0f;
++#pragma unroll
++            for (int i = 0; i < 4; ++i) { v4[i] = x[lane * 4 + i]; ss = ss + v4[i] * v4[i]; }
++            ss = warp_sum(ss);
++            const float inv = 1.0f / sqrtf(ss + 1e-6f);
++#pragma unroll
++            for (int i = 0; i < 4; ++i) {
++                float y = v4[i] * inv;
++                if (is_q) y = y * (1.0f / sqrtf((float)DK));
++                x[lane * 4 + i] = y;
++            }
++        }
++        __syncthreads();
++
++        // Phase D: Serial delta-rule recurrence (exact update4 + warp_sum4)
++        for (int rr = 0; rr < n; ++rr) {
++            const float4 k4 = reinterpret_cast<const float4*>(kt + rr * DK)[lane];
++            const float4 q4 = reinterpret_cast<const float4*>(qt + rr * DK)[lane];
++            const float4 g4 = reinterpret_cast<const float4*>(gt + rr * DK)[lane];
++            const float4 v4 = reinterpret_cast<const float4*>(vt + rr * DV)[warp];
++            float kk[4] = {k4.x, k4.y, k4.z, k4.w}, qq[4] = {q4.x, q4.y, q4.z, q4.w};
++            float gg[4] = {g4.x, g4.y, g4.z, g4.w}, vv[4] = {v4.x, v4.y, v4.z, v4.w};
++            update4(s, kk, gg, vv, bt[rr], lane);
++            float part[4];
++#pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                float o = 0.0f;
++#pragma unroll
++                for (int i = 0; i < 4; ++i) o = o + s[j][i] * qq[i];
++                part[j] = o;
++            }
++            const float o = warp_sum4(part, lane);
++            if ((lane & 7) == 0)
++                ys[rr * DV + warp * 4 + (lane >> 3)] = __float2bfloat16_rn(o);
++        }
++        __syncthreads();
++
++        // Phase E: Batch gated RMSNorm out (1 warp per token)
++        if (warp < n) {
++            const int rr = warp;
++            const __nv_bfloat16* yp = ys + rr * DV + lane * 4;
++            float yv[4], ss = 0.0f;
++#pragma unroll
++            for (int i = 0; i < 4; ++i) { yv[i] = __bfloat162float(yp[i]); ss = ss + yv[i] * yv[i]; }
++            ss = warp_sum(ss);
++            const float rinv = 1.0f / sqrtf(ss / (float)DV + eps);
++            __nv_bfloat16 g4b[4];
++            if (g_aligned) {
++                const uint2 gu = *reinterpret_cast<const uint2*>(G + (size_t)(r0 + rr) * g_stride + h * DV + lane * 4);
++                *reinterpret_cast<uint2*>(g4b) = gu;
++            } else {
++#pragma unroll
++                for (int i = 0; i < 4; ++i) g4b[i] = G[(size_t)(r0 + rr) * g_stride + h * DV + lane * 4 + i];
++            }
++            __nv_bfloat16 o4b[4];
++#pragma unroll
++            for (int i = 0; i < 4; ++i) {
++                const float yn = yv[i] * rinv;
++                const float yw = nw[i] * yn;
++                const float gate = __bfloat162float(g4b[i]);
++                o4b[i] = __float2bfloat16_rn(yw * sigmoidf_(gate));
++            }
++            const size_t obase = ((size_t)(r0 + rr) * H + h) * DV + lane * 4;
++            if (o_aligned) {
++                *reinterpret_cast<uint2*>(out + obase) = *reinterpret_cast<const uint2*>(o4b);
++            } else {
++#pragma unroll
++                for (int i = 0; i < 4; ++i) out[obase + i] = o4b[i];
++            }
++        }
++    }
++
++    if (state_out != nullptr) {
++#pragma unroll
++        for (int j = 0; j < 4; ++j)
++#pragma unroll
++            for (int i = 0; i < 4; ++i) state_out[sbase + (size_t)(warp * 4 + j) * DK + lane * 4 + i] = s[j][i];
++    }
++}
++
++}  // namespace glm_kda_exact
+diff --git a/zig/kernels/cuda/glm_kda.cu b/zig/kernels/cuda/glm_kda.cu
+index fe5c9a3..3d445b0 100644
+--- a/zig/kernels/cuda/glm_kda.cu
++++ b/zig/kernels/cuda/glm_kda.cu
+@@ -1,5 +1,6 @@
+ // GLM keeps its existing image, entry points, bounds and compiler flags.
+ #include "common/kda.cuh"
++#include "common/kda_fused_exact.cuh"
+ #include "common/kda_wy.cuh"
+ #include "glm_pdl.cuh"
+ 
+@@ -80,3 +81,27 @@ extern "C" __global__ void __launch_bounds__(512, 1) tf_glm_kda_wy_c32_bf16_3t(
+         H, P, p_stride, b_off, A, a_stride, G, g_stride,
+         cs, cw, state_in, a_log, dt_bias, norm_w, eps, lower, rows, out, state_out);
+ }
++
++// W3-3 (L7b-Exact): Single-kernel bit-exact (memcmp == 0) fused serial prep+step+out KDA prefill.
++// Grid: (H, 1, 1), Block: (1024, 1, 1), static smem = 45,888 B, 0 spills.
++// Leaves P (for convShift) and state_in untouched; zero const __restrict__ on producer-written buffers.
++extern "C" __global__ void __launch_bounds__(1024, 1) tf_glm_kda_fused_prefill(
++        int H,
++        const __nv_bfloat16* P, int p_stride, int b_off,
++        const __nv_bfloat16* A, int a_stride,
++        const __nv_bfloat16* G, int g_stride,
++        const __nv_bfloat16* cs,
++        const float* cw,
++        const float* state_in,
++        const float* a_log,
++        const float* dt_bias,
++        const __nv_bfloat16* norm_w,
++        float eps, float lower, int rows,
++        __nv_bfloat16* out,
++        float* state_out) {
++    glm_pdl::enter();
++    __shared__ __align__(16) unsigned char smem[glm_kda_exact::FUSED_SMEM_BYTES];
++    glm_kda_exact::fused_prefill_body<glm_kda_exact::FUSED_TR>(
++        H, P, p_stride, b_off, A, a_stride, G, g_stride,
++        cs, cw, state_in, a_log, dt_bias, norm_w, eps, lower, rows, out, state_out, smem);
++}
+diff --git a/zig/src/cuda/kda.zig b/zig/src/cuda/kda.zig
+index 1fe391d..ac12c3f 100644
+--- a/zig/src/cuda/kda.zig
++++ b/zig/src/cuda/kda.zig
+@@ -28,6 +28,7 @@ pub const Kernels = struct {
+     step: cuda.Function,
+     out: cuda.Function,
+     wy: ?cuda.Function = null,
++    fused_prefill: ?cuda.Function = null,
+     pdl: bool, // dependent launches (each entry opens with glm_pdl::enter()); the loader's caller opts in
+ 
+     pub fn load(m: cuda.Module) !Kernels {
+@@ -41,6 +42,11 @@ pub const Kernels = struct {
+                 k.wy = wy_fn;
+             } else |_| {}
+         }
++        k.fused_prefill = null;
++        var fp_handle: cuda.abi.Function = null;
++        if (m.d.api.cuModuleGetFunction(&fp_handle, m.handle, "tf_glm_kda_fused_prefill") == cuda.abi.success) {
++            k.fused_prefill = .{ .d = m.d, .handle = fp_handle };
++        }
+         k.pdl = false;
+         return k;
+     }
+@@ -146,6 +152,28 @@ pub fn wy(ks: *const Kernels, stream: cuda.Stream, c: Chain, rows: usize, out: u
+     try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(c.heads) }, .block = .{ .x = wy_threads }, .shared = wy_smem, .pdl = false }, stream, &a);
+ }
+ 
++/// W3-3 (L7b-Exact) bit-exact fused serial KDA prefill (`tf_glm_kda_fused_prefill`): leaves `c.p` and `c.state_in` untouched.
++pub fn fusedPrefill(ks: *const Kernels, stream: cuda.Stream, c: Chain, rows: usize, out: u64, state_out: u64) !void {
++    try validate(c, rows);
++    const f = ks.fused_prefill orelse return error.FormatNotLoaded;
++    var a: cuda.Args = .{};
++    a.add(@as(c_int, @intCast(c.heads)));
++    a.add(c.p);
++    a.add(@as(c_int, @intCast(c.p_stride)));
++    a.add(@as(c_int, @intCast(c.b_off)));
++    a.add(c.a);
++    a.add(@as(c_int, @intCast(c.a_stride)));
++    a.add(c.g);
++    a.add(@as(c_int, @intCast(c.g_stride)));
++    for ([_]u64{ c.conv_state, c.conv_w, c.state_in, c.a_log, c.dt_bias, c.norm_w }) |v| a.add(v);
++    a.add(c.eps);
++    a.add(c.lower);
++    a.add(@as(c_int, @intCast(rows)));
++    a.add(out);
++    a.add(state_out);
++    try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(c.heads) }, .block = .{ .x = 1024 }, .pdl = false }, stream, &a);
++}
++
+ /// kda.replay: the state after the first `rows` saved rows, from state_in.
+ pub fn replay(ks: *const Kernels, stream: cuda.Stream, state_in: u64, k: u64, v: u64, g: u64, b: u64, rows: usize, heads: usize, state_out: u64) !void {
+     if (heads == 0 or heads > std.math.maxInt(c_int) or rows > std.math.maxInt(c_int)) return error.KdaShape;
+diff --git a/zig/src/cuda/kda_test.zig b/zig/src/cuda/kda_test.zig
+index 00fbe72..8545a0a 100644
+--- a/zig/src/cuda/kda_test.zig
++++ b/zig/src/cuda/kda_test.zig
+@@ -138,7 +138,7 @@ test "shared KDA: chunkwise WY loads with allowDynamicShared(95872), launches ex
+ 
+         fn get(out: *cuda.abi.Function, _: cuda.abi.Module, name: [*:0]const u8) callconv(.c) cuda.abi.Result {
+             const span = std.mem.span(name);
+-            const names = [_][]const u8{ "chain", "replay", "replay_layers", "prep", "step", "out", "wy_c32_bf16_3t" };
++            const names = [_][]const u8{ "chain", "replay", "replay_layers", "prep", "step", "out", "wy_c32_bf16_3t", "fused_prefill" };
+             inline for (names, 1..) |suffix, id| if (std.mem.eql(u8, span, "tf_glm_kda_" ++ suffix)) {
+                 out.* = @ptrFromInt(id);
+                 return 0;
+@@ -225,4 +225,23 @@ test "shared KDA: chunkwise WY loads with allowDynamicShared(95872), launches ex
+     var no_wy = ks;
+     no_wy.wy = null;
+     try std.testing.expectError(error.FormatNotLoaded, kda.wy(&no_wy, stream, c, 64, 0xaaaa, 0xbbbb));
++
++    // W3-3 (L7b-Exact) bit-exact fused prefill launch ABI
++    try std.testing.expect(ks.fused_prefill != null);
++    for ([_]usize{ 1, 31, 32, 33, 63, 64, 65, 2048, 4096 }) |rows| {
++        WyCapture.calls = 0;
++        try kda.fusedPrefill(&ks, stream, c, rows, 0xaaaa, 0xbbbb);
++        try std.testing.expectEqual(@as(usize, 1), WyCapture.calls);
++        try std.testing.expectEqual(@as(usize, 8), WyCapture.last.id);
++        try std.testing.expectEqual([3]u32{ 32, 1, 1 }, WyCapture.last.grid);
++        try std.testing.expectEqual([3]u32{ 1024, 1, 1 }, WyCapture.last.block);
++        try std.testing.expectEqual(@as(u32, 0), WyCapture.last.shared);
++        try std.testing.expectEqual(@as(u64, heads), WyCapture.last.args[0]);
++        try std.testing.expectEqual(@as(u64, rows), WyCapture.last.args[16]);
++        try std.testing.expectEqual(@as(u64, 0xaaaa), WyCapture.last.args[17]);
++        try std.testing.expectEqual(@as(u64, 0xbbbb), WyCapture.last.args[18]);
++    }
++    var no_fp = ks;
++    no_fp.fused_prefill = null;
++    try std.testing.expectError(error.FormatNotLoaded, kda.fusedPrefill(&no_fp, stream, c, 64, 0xaaaa, 0xbbbb));
+ }
+diff --git a/zig/src/families/glm/cuda_kda_block.zig b/zig/src/families/glm/cuda_kda_block.zig
+index 1e290df..43249a0 100644
+--- a/zig/src/families/glm/cuda_kda_block.zig
++++ b/zig/src/families/glm/cuda_kda_block.zig
+@@ -88,7 +88,7 @@ pub fn bodyProfile(set: glue.Set, ks: *const kda.Kernels, stream: cuda.Stream, l
+     if (o_site) |at| try at.fork(stream); // TF_GLM_L2PF: o read into L2 while the chain runs
+     stamp = prof.span(profile, stream, .kda);
+     defer stamp.end();
+-    try chainRows(ks, stream, l, s, rows, conv_state, state_in, wide, prompt and set.kda_wy);
++    try chainRows(ks, stream, l, s, rows, conv_state, state_in, wide, prompt, set.kda_wy);
+     if (prompt) try glue.convShift(set, stream, conv_state, s.p, rows, rows * l.matWidth(), l.matWidth(), 1, 3 * l.heads * kda.dk);
+ }
+ 
+@@ -129,14 +129,16 @@ fn columns(set: glue.Set, stream: cuda.Stream, src: u64, cols: usize, dst: u64,
+ }
+ 
+ /// The chain over `rows` projected rows (s.p, s.ka, s.kg) on one sequence's conv window and recurrent state.
+-/// When `wy` is true (prompt passes with TF_GLM_KDA_WY=1) and the WY kernel loaded with 95,872 B opt-in smem,
+-/// dispatches `tf_glm_kda_wy_c32_bf16_3t` strictly on the prompt flag (never on `rows`), leaving `s.p` (for convShift)
+-/// and `state_in` untouched; otherwise falls back cleanly to stock `chain` / 3-kernel `prep/step/out`.
+-pub fn chainRows(ks: *const kda.Kernels, stream: cuda.Stream, l: Layer, s: Scratch, rows: usize, conv_state: u64, state_in: u64, wide: bool, wy: bool) !void {
++/// On prompt passes (`prompt == true`, never keyed on `rows`):
++/// - When `wy` is true (`TF_GLM_KDA_WY=1`) and `ks.wy != null`, dispatches chunkwise WY (`tf_glm_kda_wy_c32_bf16_3t`).
++/// - Otherwise (`TF_GLM_KDA_WY=0` default), when `ks.fused_prefill != null`, dispatches bit-exact `tf_glm_kda_fused_prefill`.
++/// Both leave `s.p` (for convShift) and `state_in` untouched. Decode (`prompt == false`) and null fallback use stock `kda.chain`.
++pub fn chainRows(ks: *const kda.Kernels, stream: cuda.Stream, l: Layer, s: Scratch, rows: usize, conv_state: u64, state_in: u64, wide: bool, prompt: bool, wy: bool) !void {
+     const n = l.heads * kda.dk;
+     const fa = 3 * n;
+     const c: kda.Chain = .{ .p = s.p, .p_stride = l.matWidth(), .b_off = fa + 2 * kda.dk, .a = s.ka, .a_stride = n, .g = s.kg, .g_stride = n, .conv_state = conv_state, .conv_w = l.conv_w, .state_in = state_in, .a_log = l.a_log, .dt_bias = l.dt_bias, .norm_w = l.norm_w, .eps = l.eps, .lower = l.lower, .heads = l.heads };
+-    if (wy and ks.wy != null) return kda.wy(ks, stream, c, rows, s.saves.out, s.saves.state_out);
++    if (prompt and wy and ks.wy != null) return kda.wy(ks, stream, c, rows, s.saves.out, s.saves.state_out);
++    if (prompt and ks.fused_prefill != null) return kda.fusedPrefill(ks, stream, c, rows, s.saves.out, s.saves.state_out);
+     try kda.chain(ks, stream, c, rows, s.saves, if (wide or rows >= kda.wide_rows) s.wide else null);
+ }
+ 
+diff --git a/zig/src/families/glm/cuda_kda_tp3_test.zig b/zig/src/families/glm/cuda_kda_tp3_test.zig
+index 480d79e..d6299cd 100644
+--- a/zig/src/families/glm/cuda_kda_tp3_test.zig
++++ b/zig/src/families/glm/cuda_kda_tp3_test.zig
+@@ -115,6 +115,7 @@ test "GLM TP3: KDA WY dispatches strictly on prompt flag (G4) and respects TF_GL
+         .step = function(&d, 14),
+         .out = function(&d, 15),
+         .wy = function(&d, 16),
++        .fused_prefill = function(&d, 17),
+         .pdl = false,
+     };
+     const l = layer(32, 4096);
+@@ -130,7 +131,7 @@ test "GLM TP3: KDA WY dispatches strictly on prompt flag (G4) and respects TF_GL
+     // Prompt + TF_GLM_KDA_WY=1: WY kernel dispatches for ANY row count (1, 17, 63, 64, 65, 2048, 4096 -> G4)
+     for ([_]usize{ 1, 17, 63, 64, 65, 2048, 4096 }) |rows| {
+         Rec.n = 0;
+-        try kda.chainRows(&ks, stream, l, scratch, rows, 0xd0000, 0xe0000, false, true);
++        try kda.chainRows(&ks, stream, l, scratch, rows, 0xd0000, 0xe0000, false, true, true);
+         try std.testing.expectEqual(@as(usize, 1), Rec.n);
+         try std.testing.expectEqual(@as(usize, 16), Rec.ids[0]);
+         try std.testing.expectEqual([3]u32{ 32, 1, 1 }, Rec.grids[0]);
+@@ -138,28 +139,46 @@ test "GLM TP3: KDA WY dispatches strictly on prompt flag (G4) and respects TF_GL
+         try std.testing.expectEqual(@as(u32, 95872), Rec.shared[0]);
+     }
+ 
+-    // TF_GLM_KDA_WY=0 (wy=false) at rows >= 64: clean fallback to stock 3-kernel prep/step/out
++    // Prompt + TF_GLM_KDA_WY=0 (default bit-exact): fused_prefill dispatches for ANY row count!
++    for ([_]usize{ 1, 17, 63, 64, 65, 2048, 4096 }) |rows| {
++        Rec.n = 0;
++        try kda.chainRows(&ks, stream, l, scratch, rows, 0xd0000, 0xe0000, false, true, false);
++        try std.testing.expectEqual(@as(usize, 1), Rec.n);
++        try std.testing.expectEqual(@as(usize, 17), Rec.ids[0]);
++        try std.testing.expectEqual([3]u32{ 32, 1, 1 }, Rec.grids[0]);
++        try std.testing.expectEqual(@as(u32, 1024), Rec.blocks[0]);
++        try std.testing.expectEqual(@as(u32, 0), Rec.shared[0]);
++    }
++
++    // Decode (prompt=false) at rows >= 64: clean fallback to stock 3-kernel prep/step/out (writes k/v/g/b saves)
+     Rec.n = 0;
+-    try kda.chainRows(&ks, stream, l, scratch, 2048, 0xd0000, 0xe0000, false, false);
++    try kda.chainRows(&ks, stream, l, scratch, 2048, 0xd0000, 0xe0000, false, false, false);
+     try std.testing.expectEqual(@as(usize, 3), Rec.n);
+     try std.testing.expectEqualSlices(usize, &.{ 13, 14, 15 }, Rec.ids[0..3]);
+ 
+-    // Decode (!prompt => wy=false) at rows < 64: wide=false -> chain; wide=true -> prep/step/out
++    // Decode (prompt=false) at rows < 64: wide=false -> chain; wide=true -> prep/step/out
+     Rec.n = 0;
+-    try kda.chainRows(&ks, stream, l, scratch, 8, 0xd0000, 0xe0000, false, false);
++    try kda.chainRows(&ks, stream, l, scratch, 8, 0xd0000, 0xe0000, false, false, false);
+     try std.testing.expectEqual(@as(usize, 1), Rec.n);
+     try std.testing.expectEqual(@as(usize, 10), Rec.ids[0]);
+ 
+     Rec.n = 0;
+-    try kda.chainRows(&ks, stream, l, scratch, 8, 0xd0000, 0xe0000, true, false);
++    try kda.chainRows(&ks, stream, l, scratch, 8, 0xd0000, 0xe0000, true, false, false);
+     try std.testing.expectEqual(@as(usize, 3), Rec.n);
+     try std.testing.expectEqualSlices(usize, &.{ 13, 14, 15 }, Rec.ids[0..3]);
+ 
+-    // Smaller-smem device (ks.wy == null): clean fallback to stock prep/step/out even when wy=true
++    // Smaller-smem device (ks.wy == null): prompt with wy=true falls back cleanly to bit-exact fused_prefill;
++    // when fused_prefill == null too, falls back to stock prep/step/out.
+     var no_wy = ks;
+     no_wy.wy = null;
+     Rec.n = 0;
+-    try kda.chainRows(&no_wy, stream, l, scratch, 2048, 0xd0000, 0xe0000, false, true);
++    try kda.chainRows(&no_wy, stream, l, scratch, 2048, 0xd0000, 0xe0000, false, true, true);
++    try std.testing.expectEqual(@as(usize, 1), Rec.n);
++    try std.testing.expectEqual(@as(usize, 17), Rec.ids[0]);
++
++    no_wy.fused_prefill = null;
++    Rec.n = 0;
++    try kda.chainRows(&no_wy, stream, l, scratch, 2048, 0xd0000, 0xe0000, false, true, true);
+     try std.testing.expectEqual(@as(usize, 3), Rec.n);
+     try std.testing.expectEqualSlices(usize, &.{ 13, 14, 15 }, Rec.ids[0..3]);
+ }
+diff --git a/zig/src/families/glm/cuda_shared.zig b/zig/src/families/glm/cuda_shared.zig
+index a5d028f..72ad06b 100644
+--- a/zig/src/families/glm/cuda_shared.zig
++++ b/zig/src/families/glm/cuda_shared.zig
+@@ -59,7 +59,7 @@ pub fn mixer(f: *const fw.Forward, r: fw.Rank, l: weights.Layer, li: usize, di:
+                 const conv = st.conv + li * 3 * st.conv_c * 2;
+                 if (b.prefill) { // a whole prompt: its rows in place, the layer committed now (as Forward.mixer)
+                     v.p = b.kproj + g.row0 * w * 2;
+-                    try kda_block.chainRows(&f.m.kda, f.stream, k, v, g.rows, conv, st.recAt(cur, li), false, f.kda_wy);
++                    try kda_block.chainRows(&f.m.kda, f.stream, k, v, g.rows, conv, st.recAt(cur, li), false, true, f.kda_wy);
+                     try glue.convShift(f.set(), f.stream, conv, v.p, g.rows, g.rows * w, w, 1, 3 * n);
+                     st.cur[li] = 1 - cur;
+                     continue;
+@@ -71,7 +71,7 @@ pub fn mixer(f: *const fw.Forward, r: fw.Rank, l: weights.Layer, li: usize, di:
+                 v.saves.v = st.save_v + kv * 2;
+                 v.saves.g = st.save_g + kv * 4;
+                 v.saves.b = st.save_b + li * fw.window_rows * st.heads * 4;
+-                try kda_block.chainRows(&f.m.kda, f.stream, k, v, g.rows, conv, st.recAt(cur, li), f.kda_wide, false);
++                try kda_block.chainRows(&f.m.kda, f.stream, k, v, g.rows, conv, st.recAt(cur, li), f.kda_wide, false, false);
+             }
+             if (out) |o| try kda_block.fill(f.set(), f.stream, k, s, 0, rows, o);
+         },
+-- 
+2.43.0
+

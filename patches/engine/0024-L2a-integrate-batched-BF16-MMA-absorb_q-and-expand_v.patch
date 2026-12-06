@@ -1,0 +1,558 @@
+From 7d3ca9df0931d1c5536b075944131a87cf7238a8 Mon Sep 17 00:00:00 2001
+From: aleka07 <alikhan.amirkhan@gmail.com>
+Date: Sat, 5 Dec 2026 02:38:16 +0500
+Subject: [PATCH 24/34] L2a: integrate batched BF16 MMA absorb_q and expand_v
+ (TF_GLM_LATENT_MMA=1)
+
+---
+ zig/kernels/cuda/glm_glue_latent.cuh     | 241 +++++++++++++++++++++++
+ zig/src/families/glm/cuda_engine.zig     |   4 +-
+ zig/src/families/glm/cuda_forward.zig    |   3 +-
+ zig/src/families/glm/cuda_glue.zig       |   3 +
+ zig/src/families/glm/cuda_kv8_test.zig   |  46 +++++
+ zig/src/families/glm/cuda_latent.zig     |  10 +
+ zig/src/families/glm/cuda_prompts.zig    |   3 +
+ zig/src/families/glm/cuda_ranks.zig      |  12 ++
+ zig/src/families/glm/cuda_ranks_test.zig |  27 ++-
+ 9 files changed, 345 insertions(+), 4 deletions(-)
+
+diff --git a/zig/kernels/cuda/glm_glue_latent.cuh b/zig/kernels/cuda/glm_glue_latent.cuh
+index bdfd4f1..c937172 100644
+--- a/zig/kernels/cuda/glm_glue_latent.cuh
++++ b/zig/kernels/cuda/glm_glue_latent.cuh
+@@ -1,6 +1,7 @@
+ // latent.py's BF16 absorb, expand and cache write by hand (the MLA layers' 512-wide latent, 256-wide heads).
+ #pragma once
+ 
++#include "common/qmm_frag.cuh"
+ #include "glm_pdl.cuh"
+ 
+ #include "glm_triton.cuh"
+@@ -70,6 +71,246 @@ extern "C" __global__ void __launch_bounds__(128)
+   }
+ }
+ 
++namespace glm_latent_mma {
++
++using namespace qmm_frag;
++
++template <int BM, int BN, int WM, int WN, int MT, int NT>
++__device__ __forceinline__ void store_coalesced_bf16(
++        unsigned char* smem_raw, const float (&acc)[MT][NT][4],
++        __nv_bfloat16* out, int64_t m0, int64_t n0, int64_t h, int64_t rows, int64_t heads, int64_t width) {
++  constexpr int THREADS = WM * WN * 32;
++  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
++  const int wm = warp / WN, wn = warp % WN;
++  __nv_bfloat16* ep = reinterpret_cast<__nv_bfloat16*>(smem_raw);
++  __syncthreads();
++#pragma unroll
++  for (int i = 0; i < MT; ++i)
++#pragma unroll
++    for (int j = 0; j < NT; ++j) {
++      const int lc = (wn * NT + j) * 8 + (lane & 3) * 2;
++#pragma unroll
++      for (int hf = 0; hf < 2; ++hf) {
++        const int lr = wm * (BM / WM) + i * 16 + (lane >> 2) + hf * 8;
++        *reinterpret_cast<__nv_bfloat162*>(ep + lr * BN + lc) =
++            __floats2bfloat162_rn(acc[i][j][2 * hf], acc[i][j][2 * hf + 1]);
++      }
++    }
++  __syncthreads();
++  constexpr int VEC_PER_ROW = BN / 8;
++  for (int idx = tid; idx < BM * VEC_PER_ROW; idx += THREADS) {
++    const int lr = idx / VEC_PER_ROW;
++    const int vc = idx % VEC_PER_ROW;
++    const int64_t gr = m0 + lr;
++    if (gr < rows) {
++      *reinterpret_cast<uint4*>(out + (gr * heads + h) * width + n0 + vc * 8) =
++          *reinterpret_cast<const uint4*>(ep + lr * BN + vc * 8);
++    }
++  }
++}
++
++// Batched BF16 MMA absorb_q: BK=64 (128 B cache-line loads), BN=128, STAGES=2 -> 49,152 B static smem (2 CTAs/SM).
++template <int BM, int BN, int WM, int WN, int STAGES, bool N_FAST = false>
++__device__ __forceinline__ void absorb_q_bk64(const __nv_bfloat16* q, const __nv_bfloat16* wk, __nv_bfloat16* qa,
++                                              int64_t rows, int64_t heads) {
++  constexpr int D = 256, LW = 512, BK = 64;
++  constexpr int MT = BM / WM / 16, NT = BN / WN / 8, THREADS = WM * WN * 32;
++  constexpr int A_CHUNKS = BK / 8;
++  constexpr int B_CHUNKS = BN / 8;
++  constexpr int A_ROW_B = BK * 2;
++  constexpr int B_ROW_B = BN * 2;
++  constexpr int A_STAGE = BM * A_ROW_B;
++  constexpr int B_STAGE = BK * B_ROW_B;
++  constexpr int STAGE_B = A_STAGE + B_STAGE;
++
++  __shared__ __align__(128) unsigned char buf[STAGES * STAGE_B];
++
++  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
++  const int wm = warp / WN, wn = warp % WN;
++  const int64_t m0 = (int64_t)(N_FAST ? blockIdx.y : blockIdx.x) * BM;
++  const int64_t n0 = (int64_t)(N_FAST ? blockIdx.x : blockIdx.y) * BN;
++  const int64_t h  = (int64_t)blockIdx.z;
++
++  const __nv_bfloat16* wk_h = wk + h * D * LW + n0;
++  auto stage = [&](int st) { return buf + st * STAGE_B; };
++
++  auto load = [&](int st, int k0) {
++    unsigned char* sa = stage(st);
++    unsigned char* sb = sa + A_STAGE;
++    for (int c = tid; c < BM * A_CHUNKS; c += THREADS) {
++      const int r = c >> 3, ch = c & 7;
++      const int64_t gr = m0 + r;
++      const bool ok = gr < rows;
++      const __nv_bfloat16* src = q + ((ok ? gr : (rows - 1)) * heads + h) * D + k0 + ch * 8;
++      cp16z(sa + r * A_ROW_B + swz<8>(r, ch) * 16, src, ok);
++    }
++    for (int c = tid; c < BK * B_CHUNKS; c += THREADS) {
++      const int kb = c / B_CHUNKS, ch = c % B_CHUNKS;
++      const int sw_ch = (ch & ~7) | ((ch & 7) ^ (kb & 7));
++      cp16(sb + kb * B_ROW_B + sw_ch * 16, wk_h + (int64_t)(k0 + kb) * LW + ch * 8);
++    }
++  };
++
++  float acc[MT][NT][4];
++#pragma unroll
++  for (int i = 0; i < MT; ++i)
++#pragma unroll
++    for (int j = 0; j < NT; ++j)
++      acc[i][j][0] = acc[i][j][1] = acc[i][j][2] = acc[i][j][3] = 0.0f;
++
++  constexpr int KSTEPS = D / BK;
++#pragma unroll
++  for (int st = 0; st < STAGES - 1; ++st) {
++    load(st, st * BK);
++    commit();
++  }
++
++  for (int it = 0; it < KSTEPS; ++it) {
++    wait<STAGES - 2>();
++    __syncthreads();
++    const int next = it + STAGES - 1;
++    if (next < KSTEPS) load(next % STAGES, next * BK);
++    commit();
++
++    const unsigned char* sa = stage(it % STAGES);
++    const unsigned char* sb = sa + A_STAGE;
++
++#pragma unroll
++    for (int kk = 0; kk < 4; ++kk) {
++      uint32_t a[MT][4];
++#pragma unroll
++      for (int i = 0; i < MT; ++i) {
++        const int r = wm * (BM / WM) + i * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
++        const int ch = kk * 2 + (lane >> 4);
++        ldmatrix4(a[i], sa + r * A_ROW_B + swz<8>(r, ch) * 16);
++      }
++      const int kb = kk * 16 + (lane & 15);
++#pragma unroll
++      for (int j2 = 0; j2 < NT; j2 += 2) {
++        uint32_t b[4];
++        const int ch_b = wn * NT + j2 + (lane >> 4);
++        const int sw_ch = (ch_b & ~7) | ((ch_b & 7) ^ (kb & 7));
++        ldmatrix4t(b, sb + kb * B_ROW_B + sw_ch * 16);
++#pragma unroll
++        for (int i = 0; i < MT; ++i) {
++          mma(acc[i][j2],     a[i], b[0], b[1]);
++          mma(acc[i][j2 + 1], a[i], b[2], b[3]);
++        }
++      }
++    }
++  }
++  wait<0>();
++
++  store_coalesced_bf16<BM, BN, WM, WN, MT, NT>(buf, acc, qa, m0, n0, h, rows, heads, LW);
++}
++
++// Batched BF16 MMA expand_v: BK=64 (128 B cache-line loads), BN=128, STAGES=2 -> 49,152 B static smem (2 CTAs/SM).
++template <int BM, int BN, int WM, int WN, int STAGES, bool N_FAST = false>
++__device__ __forceinline__ void expand_v_bk64(const __nv_bfloat16* ol, const __nv_bfloat16* wv, __nv_bfloat16* out,
++                                              int64_t rows, int64_t heads) {
++  constexpr int DV = 256, LW = 512, BK = 64;
++  constexpr int MT = BM / WM / 16, NT = BN / WN / 8, THREADS = WM * WN * 32;
++  constexpr int CHUNKS = BK / 8;
++  constexpr int ROW_B = BK * 2;
++  constexpr int A_STAGE = BM * ROW_B;
++  constexpr int B_STAGE = BN * ROW_B;
++  constexpr int STAGE_B = A_STAGE + B_STAGE;
++
++  __shared__ __align__(128) unsigned char buf[STAGES * STAGE_B];
++
++  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
++  const int wm = warp / WN, wn = warp % WN;
++  const int64_t m0 = (int64_t)(N_FAST ? blockIdx.y : blockIdx.x) * BM;
++  const int64_t n0 = (int64_t)(N_FAST ? blockIdx.x : blockIdx.y) * BN;
++  const int64_t h  = (int64_t)blockIdx.z;
++
++  const __nv_bfloat16* wv_hn = wv + (h * DV + n0) * LW;
++  auto stage = [&](int st) { return buf + st * STAGE_B; };
++
++  auto load = [&](int st, int k0) {
++    unsigned char* sa = stage(st);
++    unsigned char* sb = sa + A_STAGE;
++    for (int c = tid; c < BM * CHUNKS; c += THREADS) {
++      const int r = c >> 3, ch = c & 7;
++      const int64_t gr = m0 + r;
++      const bool ok = gr < rows;
++      const __nv_bfloat16* src = ol + ((ok ? gr : (rows - 1)) * heads + h) * LW + k0 + ch * 8;
++      cp16z(sa + r * ROW_B + swz<8>(r, ch) * 16, src, ok);
++    }
++    for (int c = tid; c < BN * CHUNKS; c += THREADS) {
++      const int nb = c >> 3, ch = c & 7;
++      cp16(sb + nb * ROW_B + swz<8>(nb, ch) * 16, wv_hn + (int64_t)nb * LW + k0 + ch * 8);
++    }
++  };
++
++  float acc[MT][NT][4];
++#pragma unroll
++  for (int i = 0; i < MT; ++i)
++#pragma unroll
++    for (int j = 0; j < NT; ++j)
++      acc[i][j][0] = acc[i][j][1] = acc[i][j][2] = acc[i][j][3] = 0.0f;
++
++  constexpr int KSTEPS = LW / BK;
++#pragma unroll
++  for (int st = 0; st < STAGES - 1; ++st) {
++    load(st, st * BK);
++    commit();
++  }
++
++  for (int it = 0; it < KSTEPS; ++it) {
++    wait<STAGES - 2>();
++    __syncthreads();
++    const int next = it + STAGES - 1;
++    if (next < KSTEPS) load(next % STAGES, next * BK);
++    commit();
++
++    const unsigned char* sa = stage(it % STAGES);
++    const unsigned char* sb = sa + A_STAGE;
++
++#pragma unroll
++    for (int kk = 0; kk < 4; ++kk) {
++      uint32_t a[MT][4];
++#pragma unroll
++      for (int i = 0; i < MT; ++i) {
++        const int r = wm * (BM / WM) + i * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
++        const int ch = kk * 2 + (lane >> 4);
++        ldmatrix4(a[i], sa + r * ROW_B + swz<8>(r, ch) * 16);
++      }
++      const int ch_b = kk * 2 + ((lane >> 3) & 1);
++#pragma unroll
++      for (int j2 = 0; j2 < NT; j2 += 2) {
++        uint32_t b[4];
++        const int nb = (wn * NT + j2) * 8 + (lane >> 4) * 8 + (lane & 7);
++        ldmatrix4(b, sb + nb * ROW_B + swz<8>(nb, ch_b) * 16);
++#pragma unroll
++        for (int i = 0; i < MT; ++i) {
++          mma(acc[i][j2],     a[i], b[0], b[1]);
++          mma(acc[i][j2 + 1], a[i], b[2], b[3]);
++        }
++      }
++    }
++  }
++  wait<0>();
++
++  store_coalesced_bf16<BM, BN, WM, WN, MT, NT>(buf, acc, out, m0, n0, h, rows, heads, DV);
++}
++
++}  // namespace glm_latent_mma
++
++extern "C" __global__ void __launch_bounds__(256, 2)
++    tf_glm_absorb_q_mma(const __nv_bfloat16* q, const __nv_bfloat16* wk, __nv_bfloat16* qa,
++                        int64_t rows, int64_t heads) {
++  glm_pdl::enter();
++  glm_latent_mma::absorb_q_bk64<64, 128, 2, 4, 2, true>(q, wk, qa, rows, heads);
++}
++
++extern "C" __global__ void __launch_bounds__(256, 2)
++    tf_glm_expand_v_mma(const __nv_bfloat16* ol, const __nv_bfloat16* wv, __nv_bfloat16* out,
++                        int64_t rows, int64_t heads) {
++  glm_pdl::enter();
++  glm_latent_mma::expand_v_bk64<64, 128, 2, 4, 2, true>(ol, wv, out, rows, heads);
++}
++
+ namespace glm_pages {
+ 
+ // Row r's first element in a cache of `width`-element rows: in order (pt null), or row r % P of page pt[r / P].
+diff --git a/zig/src/families/glm/cuda_engine.zig b/zig/src/families/glm/cuda_engine.zig
+index 9c5b0e3..6299586 100644
+--- a/zig/src/families/glm/cuda_engine.zig
++++ b/zig/src/families/glm/cuda_engine.zig
+@@ -297,7 +297,7 @@ pub const Engine = struct {
+     pub fn view(e: *Engine, b: *fw.Buffers, out: *[1]fw.Rank) fw.Forward {
+         out.* = .{.{ .w = &e.w, .st = &e.cur.st, .b = b }};
+         const im: ?fw.ImageRows = if (e.images) |v| .{ .v = v, .slot = e.slot } else null;
+-        return .{ .d = e.d, .m = &e.m, .stream = e.stream, .ranks = out, .exchange = e.exchange(), .pieces = prompt_pair.piecesOf(e, b), .split = e.settings.split, .ring = e.settings.ring, .kda_wide = e.settings.kda_wide, .images = im, .taps = if (e.drafter) |dr| dr.taps(b == &e.bp) else null, .l2pf = if (e.l2pf) |*p| p else null, .kv = e.kvCtx(), .topk_tau = e.settings.topk_tau, .topk_min = e.settings.topk_min, .topk_renorm = e.settings.topk_renorm, .mla_fused = e.settings.mla_fused };
++        return .{ .d = e.d, .m = &e.m, .stream = e.stream, .ranks = out, .exchange = e.exchange(), .pieces = prompt_pair.piecesOf(e, b), .split = e.settings.split, .ring = e.settings.ring, .kda_wide = e.settings.kda_wide, .images = im, .taps = if (e.drafter) |dr| dr.taps(b == &e.bp) else null, .l2pf = if (e.l2pf) |*p| p else null, .kv = e.kvCtx(), .topk_tau = e.settings.topk_tau, .topk_min = e.settings.topk_min, .topk_renorm = e.settings.topk_renorm, .mla_fused = e.settings.mla_fused, .latent_mma = e.settings.latent_mma };
+     }
+ 
+     /// TF_GLM_KV_SHARD: the exchange room for owner-computed attention (a prompt chunk's rows of this rank's heads,
+@@ -535,7 +535,7 @@ pub const Engine = struct {
+             rows += p.ids.len;
+         }
+         var one: [1]fw.Rank = .{.{ .w = &e.w, .st = segs[0].st, .b = b, .segs = segs[0..parts.len] }};
+-        const f: fw.Forward = .{ .d = e.d, .m = &e.m, .stream = e.stream, .ranks = &one, .exchange = e.exchange(), .pieces = null, .split = e.settings.split, .ring = e.settings.ring, .kda_wide = e.settings.kda_wide, .taps = if (e.drafter) |dr| dr.taps(false) else null, .l2pf = if (e.l2pf) |*p| p else null, .kv = e.kvCtx(), .topk_tau = e.settings.topk_tau, .topk_min = e.settings.topk_min, .topk_renorm = e.settings.topk_renorm, .mla_fused = e.settings.mla_fused };
++        const f: fw.Forward = .{ .d = e.d, .m = &e.m, .stream = e.stream, .ranks = &one, .exchange = e.exchange(), .pieces = null, .split = e.settings.split, .ring = e.settings.ring, .kda_wide = e.settings.kda_wide, .taps = if (e.drafter) |dr| dr.taps(false) else null, .l2pf = if (e.l2pf) |*p| p else null, .kv = e.kvCtx(), .topk_tau = e.settings.topk_tau, .topk_min = e.settings.topk_min, .topk_renorm = e.settings.topk_renorm, .mla_fused = e.settings.mla_fused, .latent_mma = e.settings.latent_mma };
+         try f.run(@ptrCast(ids[0..rows]));
+         if (e.drafter) |dr| for (parts, segs[0..parts.len], 0..) |p, g, i| try dr.noteVerify(p.slot, g.row0, g.rows, g.st.pos, i == 0);
+         for (parts, segs[0..parts.len]) |p, g| {
+diff --git a/zig/src/families/glm/cuda_forward.zig b/zig/src/families/glm/cuda_forward.zig
+index 48d06ff..8b45539 100644
+--- a/zig/src/families/glm/cuda_forward.zig
++++ b/zig/src/families/glm/cuda_forward.zig
+@@ -164,6 +164,7 @@ pub const Forward = struct {
+     topk_min: u8 = 6, // TF_GLM_TOPK_MIN: minimum routed experts kept per row when pruning is enabled
+     topk_renorm: bool = true, // TF_GLM_TOPK_RENORM: renormalize kept routed weights before scaling
+     mla_fused: bool = true, // TF_GLM_MLA_FUSED: bit-exact pipelined non-split-K FP8 paged MLA prefill
++    latent_mma: bool = true, // TF_GLM_LATENT_MMA: batched BF16 MMA absorb_q/expand_v on prompt
+ 
+     /// TF_GLM_L2PF on this forward: a decode window of this process's one rank (a prompt chunk reads at full rate).
+     pub fn prefetch(f: *const Forward) ?*const l2pf_mod.L2pf {
+@@ -171,7 +172,7 @@ pub const Forward = struct {
+     }
+ 
+     pub fn set(f: *const Forward) glue.Set {
+-        return .{ .glue = &f.m.glue, .index = if (f.m.index) |*x| x else null, .mm = if (f.m.tiled) &f.m.mm else null, .packs = f.m.packs, .prompt = f.ranks[0].b.prefill, .mla_fused = f.mla_fused, .linear = .{ .lane = &f.m.lane }, .copy_rows = f.m.copy_rows, .dsel = f.m.dsel };
++        return .{ .glue = &f.m.glue, .index = if (f.m.index) |*x| x else null, .mm = if (f.m.tiled) &f.m.mm else null, .packs = f.m.packs, .prompt = f.ranks[0].b.prefill, .mla_fused = f.mla_fused, .latent_mma = f.latent_mma, .linear = .{ .lane = &f.m.lane }, .copy_rows = f.m.copy_rows, .dsel = f.m.dsel };
+     }
+ 
+     /// The layer sums' boundary (cuda_boundary.zig): every rank's fp32 partial into every gathered buffer.
+diff --git a/zig/src/families/glm/cuda_glue.zig b/zig/src/families/glm/cuda_glue.zig
+index 2aec824..e98dff8 100644
+--- a/zig/src/families/glm/cuda_glue.zig
++++ b/zig/src/families/glm/cuda_glue.zig
+@@ -14,6 +14,7 @@ pub const Set = struct {
+     packs: ?*const mm_mod.Packed = null,
+     prompt: bool = false,
+     mla_fused: bool = true,
++    latent_mma: bool = true,
+     linear: cuda.qlinear.Linear = .{},
+     copy_rows: ?cuda.Function = null,
+     /// A decode window's DSA select on many CTAs (cuda_sparse.decodeSelect; TF_GLM_DSEL, default on).
+@@ -50,7 +51,9 @@ pub const Kernels = struct {
+     hc_finish: cuda.Function,
+     hc_finish_f32w: cuda.Function,
+     absorb_q: cuda.Function,
++    absorb_q_mma: cuda.Function,
+     expand_v: cuda.Function,
++    expand_v_mma: cuda.Function,
+     lat_write: cuda.Function,
+     lat_write_fp8: cuda.Function,
+     lat_write_fp8_paged: cuda.Function,
+diff --git a/zig/src/families/glm/cuda_kv8_test.zig b/zig/src/families/glm/cuda_kv8_test.zig
+index 29fc835..6839050 100644
+--- a/zig/src/families/glm/cuda_kv8_test.zig
++++ b/zig/src/families/glm/cuda_kv8_test.zig
+@@ -617,3 +617,49 @@ test "GLM FP8 KV: prompt fused EXACT-512 MLA dispatches strictly on prompt flag
+     try t.expectEqual(kid(ks.chunks_32_fp8_paged), Rec.ids[0]);
+     try t.expectEqual(kid(ks.merge), Rec.ids[1]);
+ }
++
++test "GLM FP8 KV: absorbQ and expandV MMA dispatch strictly on prompt flag and respect TF_GLM_LATENT_MMA=0" {
++    const glue = @import("cuda_glue.zig");
++    const latent = @import("cuda_latent.zig");
++    var d: cuda.Driver = undefined;
++    var ks: glue.Kernels = undefined;
++    recording(&d, &ks);
++    Rec.arity[kid(ks.absorb_q_mma)] = 5;
++    Rec.arity[kid(ks.expand_v_mma)] = 5;
++    const stream: cuda.Stream = .{ .d = &d, .handle = null };
++
++    // Prompt + latent_mma=true: MMA kernels for ANY row count (1, 63, 64, 65, 2048 -> G4 invariant)
++    const prompt_on: glue.Set = .{ .glue = &ks, .prompt = true, .latent_mma = true };
++    for ([_]usize{ 1, 63, 64, 65, 2048 }) |rows| {
++        Rec.n = 0;
++        try latent.absorbQ(prompt_on, stream, 0x100, 0x200, 0x300, rows, 32, 256, 512);
++        try latent.expandV(prompt_on, stream, 0x400, 0x500, 0x600, rows, 32, 256, 512);
++        try t.expectEqual(@as(usize, 2), Rec.n);
++        try t.expectEqual(kid(ks.absorb_q_mma), Rec.ids[0]);
++        try t.expectEqual([3]u32{ 4, @intCast((rows + 63) / 64), 32 }, Rec.grid[0]);
++        try t.expectEqual(@as(u32, 256), Rec.blocks[0]);
++        try t.expectEqual(@as(u32, 0), Rec.shared[0]);
++        try t.expectEqualSlices(u64, &.{ 0x100, 0x200, 0x300, rows, 32 }, Rec.args[0][0..5]);
++
++        try t.expectEqual(kid(ks.expand_v_mma), Rec.ids[1]);
++        try t.expectEqual([3]u32{ 2, @intCast((rows + 63) / 64), 32 }, Rec.grid[1]);
++        try t.expectEqual(@as(u32, 256), Rec.blocks[1]);
++        try t.expectEqual(@as(u32, 0), Rec.shared[1]);
++        try t.expectEqualSlices(u64, &.{ 0x400, 0x500, 0x600, rows, 32 }, Rec.args[1][0..5]);
++    }
++
++    // Decode (!prompt) or TF_GLM_LATENT_MMA=0: stock scalar kernels
++    for ([_]glue.Set{
++        .{ .glue = &ks, .prompt = false, .latent_mma = true },
++        .{ .glue = &ks, .prompt = true, .latent_mma = false },
++    }) |set| {
++        Rec.n = 0;
++        try latent.absorbQ(set, stream, 0x100, 0x200, 0x300, 64, 32, 256, 512);
++        try latent.expandV(set, stream, 0x400, 0x500, 0x600, 64, 32, 256, 512);
++        try t.expectEqual(@as(usize, 2), Rec.n);
++        try t.expectEqual(kid(ks.absorb_q), Rec.ids[0]);
++        try t.expectEqual(kid(ks.expand_v), Rec.ids[1]);
++        try t.expectEqual(@as(u32, 128), Rec.blocks[0]);
++        try t.expectEqual(@as(u32, 128), Rec.blocks[1]);
++    }
++}
+diff --git a/zig/src/families/glm/cuda_latent.zig b/zig/src/families/glm/cuda_latent.zig
+index ac2cc1f..4235682 100644
+--- a/zig/src/families/glm/cuda_latent.zig
++++ b/zig/src/families/glm/cuda_latent.zig
+@@ -30,6 +30,11 @@ fn cdiv(a: usize, b: usize) u32 {
+ /// latent.absorb_q (BF16 kv_b): out [rows][heads][lw] bf16 = q [rows][heads][d] . wk [heads][d][lw], fp32 sums.
+ pub fn absorbQ(set: glue.Set, stream: cuda.Stream, q: u64, wk: u64, out: u64, rows: usize, heads: usize, d: usize, lw: usize) !void {
+     if (d != 256 or lw != 512) return error.LatentShape;
++    if (set.prompt and set.latent_mma) {
++        var a: cuda.Args = .{};
++        inline for (.{ q, wk, out, @as(i64, @intCast(rows)), @as(i64, @intCast(heads)) }) |v| a.add(v);
++        return cuda_pdl.launch(set.glue.absorb_q_mma, .{ .grid = .{ .x = @intCast(lw / 128), .y = cdiv(rows, 64), .z = @intCast(heads) }, .block = .{ .x = 256 } }, stream, &a);
++    }
+     try rowBlocks(set.glue.absorb_q, stream, q, wk, out, rows, heads, lw / 32);
+ }
+ 
+@@ -44,6 +49,11 @@ fn rowBlocks(f: cuda.Function, stream: cuda.Stream, in: u64, w: u64, out: u64, r
+ /// latent.expand_v (BF16 kv_b): out [rows][heads][dv] bf16 = o_lat [rows][heads][lw] . wv [heads][dv][lw].
+ pub fn expandV(set: glue.Set, stream: cuda.Stream, ol: u64, wv: u64, out: u64, rows: usize, heads: usize, dv: usize, lw: usize) !void {
+     if (dv != 256 or lw != 512) return error.LatentShape;
++    if (set.prompt and set.latent_mma) {
++        var a: cuda.Args = .{};
++        inline for (.{ ol, wv, out, @as(i64, @intCast(rows)), @as(i64, @intCast(heads)) }) |v| a.add(v);
++        return cuda_pdl.launch(set.glue.expand_v_mma, .{ .grid = .{ .x = @intCast(dv / 128), .y = cdiv(rows, 64), .z = @intCast(heads) }, .block = .{ .x = 256 } }, stream, &a);
++    }
+     try rowBlocks(set.glue.expand_v, stream, ol, wv, out, rows, heads, dv / 16);
+ }
+ 
+diff --git a/zig/src/families/glm/cuda_prompts.zig b/zig/src/families/glm/cuda_prompts.zig
+index b5ad146..86d958e 100644
+--- a/zig/src/families/glm/cuda_prompts.zig
++++ b/zig/src/families/glm/cuda_prompts.zig
+@@ -47,6 +47,9 @@ pub fn pass(e: anytype, parts: []const engine.Prompt, firsts: []u32, comptime Fo
+     if (comptime @hasField(Forward, "mla_fused") and @hasField(@TypeOf(e.settings), "mla_fused")) {
+         f.mla_fused = e.settings.mla_fused;
+     }
++    if (comptime @hasField(Forward, "latent_mma") and @hasField(@TypeOf(e.settings), "latent_mma")) {
++        f.latent_mma = e.settings.latent_mma;
++    }
+     // TF_GLM_KV_SHARD: a prompt one rank holds alone attends owner-computed, unpieced (an engine without it: none)
+     if (comptime @hasField(@TypeOf(e.settings), "kv_shard") and @hasDecl(@TypeOf(e.*), "kvCtx")) if (e.settings.kv_shard.on) {
+         f.kv = e.kvCtx();
+diff --git a/zig/src/families/glm/cuda_ranks.zig b/zig/src/families/glm/cuda_ranks.zig
+index ee865b2..8312335 100644
+--- a/zig/src/families/glm/cuda_ranks.zig
++++ b/zig/src/families/glm/cuda_ranks.zig
+@@ -36,6 +36,7 @@ pub const Settings = struct {
+     topk_min: u8 = 6, // TF_GLM_TOPK_MIN: minimum routed experts kept per row when pruning is enabled (1..8)
+     topk_renorm: bool = true, // TF_GLM_TOPK_RENORM: renormalize kept routed weights before scaling (0 or 1)
+     mla_fused: bool = true, // TF_GLM_MLA_FUSED: 1 (bit-exact pipelined non-split-K FP8 paged MLA prefill) or 0
++    latent_mma: bool = true, // TF_GLM_LATENT_MMA: 1 (batched BF16 MMA absorb_q/expand_v on prompt) or 0
+ 
+     /// The settings `get` gives, blank text as unset; `problem` names a value that is not one of the choices.
+     pub fn read(comptime get: *const fn ([:0]const u8) ?[]const u8, problem: *[]const u8) !Settings {
+@@ -211,6 +212,12 @@ pub const Settings = struct {
+                 return error.BadSetting;
+             }
+         }
++        if (get("TF_GLM_LATENT_MMA")) |v| {
++            if (std.mem.eql(u8, v, "1")) s.latent_mma = true else if (std.mem.eql(u8, v, "0")) s.latent_mma = false else {
++                problem.* = "TF_GLM_LATENT_MMA: 0 or 1";
++                return error.BadSetting;
++            }
++        }
+         // refused here, before the weights load: the wire's bootstrap meets at rank 0, its kernel comes from the image
+         if (s.roce_multi and (get("TF_TP_MASTER") == null or get("TF_TP_KERNEL_IMAGE") == null)) {
+             problem.* = "TF_GLM_ROCE_MULTI=1 requires TF_TP_MASTER and TF_TP_KERNEL_IMAGE";
+@@ -277,6 +284,7 @@ pub const Fingerprint = extern struct {
+     topk_tau_bits: u32 = 0, // TF_GLM_TOPK_TAU IEEE-754 f32 bits (0: off, stock exact)
+     topk_cfg: u32 = (6 << 1) | 1, // (TF_GLM_TOPK_MIN << 1) | TF_GLM_TOPK_RENORM
+     mla_fused: u32 = 1, // TF_GLM_MLA_FUSED: 1 (bit-exact pipelined non-split-K FP8 paged MLA prefill) or 0
++    latent_mma: u32 = 1, // TF_GLM_LATENT_MMA: 1 (batched BF16 MMA absorb_q/expand_v on prompt) or 0
+     capacity: u64, // tokens a sequence holds
+     heat_high: f64, // the heat bands in degrees (0 and 0: off): every rank must wait alike
+     heat_low: f64,
+@@ -318,6 +326,7 @@ pub const Fingerprint = extern struct {
+         topk_tau_bits,
+         topk_cfg,
+         mla_fused,
++        latent_mma,
+         capacity,
+         heat_high,
+         heat_low,
+@@ -365,6 +374,7 @@ pub const Fingerprint = extern struct {
+             .topk_tau_bits = @bitCast(if (s.topk_tau == 0.0) @as(f32, 0.0) else s.topk_tau),
+             .topk_cfg = (@as(u32, s.topk_min) << 1) | @intFromBool(s.topk_renorm),
+             .mla_fused = @intFromBool(s.mla_fused),
++            .latent_mma = @intFromBool(s.latent_mma),
+             .capacity = capacity,
+             .heat_high = if (s.heat) |b| b.high_c else 0,
+             .heat_low = if (s.heat) |b| b.low_c else 0,
+@@ -414,6 +424,7 @@ pub fn mismatch(all: []const Fingerprint) ?Mismatch {
+             "topk_tau_bits",
+             "topk_cfg",
+             "mla_fused",
++            "latent_mma",
+             "capacity",
+             "heat_high",
+             "heat_low",
+@@ -545,6 +556,7 @@ fn explain(f: Fingerprint.Field) []const u8 {
+         .topk_tau_bits => "TF_GLM_TOPK_TAU",
+         .topk_cfg => "TF_GLM_TOPK_MIN or TF_GLM_TOPK_RENORM",
+         .mla_fused => "TF_GLM_MLA_FUSED",
++        .latent_mma => "TF_GLM_LATENT_MMA",
+         .capacity => "the sequence capacity (the context)",
+         .heat_high => "TF_HEAT_HIGH",
+         .heat_low => "TF_HEAT_LOW",
+diff --git a/zig/src/families/glm/cuda_ranks_test.zig b/zig/src/families/glm/cuda_ranks_test.zig
+index 76115e3..0fe7f05 100644
+--- a/zig/src/families/glm/cuda_ranks_test.zig
++++ b/zig/src/families/glm/cuda_ranks_test.zig
+@@ -85,6 +85,8 @@ test "fingerprints: agreeing ranks pass; the first differing field and rank are
+     try std.testing.expectEqual(Mismatch{ .field = .topk_cfg, .rank = 1 }, mismatch(&all).?);
+     all[1] = Fingerprint.of(2, 1, .{ .mla_fused = false }, 8192, true, h0, h0, hashBytes("/hub/snapshots/423acf37"));
+     try std.testing.expectEqual(Mismatch{ .field = .mla_fused, .rank = 1 }, mismatch(&all).?);
++    all[1] = Fingerprint.of(2, 1, .{ .latent_mma = false }, 8192, true, h0, h0, hashBytes("/hub/snapshots/423acf37"));
++    try std.testing.expectEqual(Mismatch{ .field = .latent_mma, .rank = 1 }, mismatch(&all).?);
+ }
+ 
+ test "TF_GLM_TOPK_TAU, _MIN, _RENORM: off by default, bounded parsing, refusals and rank agreement" {
+@@ -172,6 +174,29 @@ test "TF_GLM_MLA_FUSED: on by default, 0 or 1, bad value refused" {
+     try std.testing.expectEqualStrings("TF_GLM_MLA_FUSED: 0 or 1", problem);
+ }
+ 
++test "TF_GLM_LATENT_MMA: on by default, 0 or 1, bad value refused" {
++    const Env = struct {
++        fn empty(_: [:0]const u8) ?[]const u8 {
++            return null;
++        }
++        fn off(k: [:0]const u8) ?[]const u8 {
++            return if (std.mem.eql(u8, k, "TF_GLM_LATENT_MMA")) "0" else null;
++        }
++        fn on(k: [:0]const u8) ?[]const u8 {
++            return if (std.mem.eql(u8, k, "TF_GLM_LATENT_MMA")) "1" else null;
++        }
++        fn bad_v(k: [:0]const u8) ?[]const u8 {
++            return if (std.mem.eql(u8, k, "TF_GLM_LATENT_MMA")) "yes" else null;
++        }
++    };
++    var problem: []const u8 = "";
++    try std.testing.expect((try Settings.read(&Env.empty, &problem)).latent_mma);
++    try std.testing.expect(!(try Settings.read(&Env.off, &problem)).latent_mma);
++    try std.testing.expect((try Settings.read(&Env.on, &problem)).latent_mma);
++    try std.testing.expectError(error.BadSetting, Settings.read(&Env.bad_v, &problem));
++    try std.testing.expectEqualStrings("TF_GLM_LATENT_MMA: 0 or 1", problem);
++}
++
+ /// A world seen from `rank`: a group that sends to or receives from a rank it cannot reach fails at its end.
+ pub const Fabric = struct {
+     pub var world: usize = 4;
+@@ -281,7 +306,7 @@ test "every media limit is part of the ranks' agreement" {
+ test "every scheduling and identity field that differs stops the ranks" {
+     const zero = Fingerprint.of(2, 0, .{}, 8192, true, @splat(0), @splat(0), hashBytes("/same"));
+     const one = Fingerprint.of(2, 1, .{}, 8192, true, @splat(0), @splat(0), hashBytes("/same"));
+-    inline for (.{ "layout", "world", "rank", "pages", "split", "kda_wide", "kda_pad", "kv_live_half", "pieces", "solo", "pair", "layers", "mtp", "mtp_body", "vision", "video_tokens", "max_images", "max_videos", "max_frames", "roce_multi", "roce_wide", "kv_host", "topk_tau_bits", "topk_cfg", "mla_fused", "capacity", "heat_high", "heat_low", "kv_host_gib" }) |name| {
++    inline for (.{ "layout", "world", "rank", "pages", "split", "kda_wide", "kda_pad", "kv_live_half", "pieces", "solo", "pair", "layers", "mtp", "mtp_body", "vision", "video_tokens", "max_images", "max_videos", "max_frames", "roce_multi", "roce_wide", "kv_host", "topk_tau_bits", "topk_cfg", "mla_fused", "latent_mma", "capacity", "heat_high", "heat_low", "kv_host_gib" }) |name| {
+         var all = [_]Fingerprint{ zero, one };
+         @field(all[1], name) += 1;
+         try std.testing.expectEqual(@field(Fingerprint.Field, name), mismatch(&all).?.field);
+-- 
+2.43.0
+

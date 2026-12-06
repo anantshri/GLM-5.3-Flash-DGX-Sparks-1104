@@ -1,0 +1,185 @@
+From 50ef9b30e61b469a18fda51d07d7eaf535320c4d Mon Sep 17 00:00:00 2001
+From: aleka07 <alikhan.amirkhan@gmail.com>
+Date: Sat, 5 Dec 2026 04:40:55 +0500
+Subject: [PATCH 31/34] W3-2 (L3a-Exact): bit-exact streaming
+ combine_f32_shared (no put_slot) + float4 prompt_down
+
+---
+ zig/kernels/cuda/exl3_experts.cu       |  9 ++++--
+ zig/kernels/cuda/glm_glue_rows.cuh     | 30 ++++++++++++++++++++
+ zig/src/families/glm/cuda_glue.zig     | 11 ++++++++
+ zig/src/families/glm/cuda_kv8_test.zig | 38 +++++++++++++++++++++-----
+ zig/src/families/glm/cuda_moe.zig      |  3 ++
+ 5 files changed, 81 insertions(+), 10 deletions(-)
+
+diff --git a/zig/kernels/cuda/exl3_experts.cu b/zig/kernels/cuda/exl3_experts.cu
+index 90e6d77..f5821e7 100644
+--- a/zig/kernels/cuda/exl3_experts.cu
++++ b/zig/kernels/cuda/exl3_experts.cu
+@@ -372,9 +372,12 @@ __device__ __forceinline__ void prompt_down(const half* __restrict__ Xd, const u
+ #pragma unroll
+                 for (int j = 0; j < 4; ++j) v[j] = Ed[(size_t)i * DN_ES + blk * 128 + 4 * lane + j];
+                 fwht128(v, lane);
+-                float* o = y + (size_t)p * D + n;
+-#pragma unroll
+-                for (int j = 0; j < 4; ++j) o[j] = v[j] * HAD_SCALE * __half2float(svh_d[(size_t)e * D + n + j]);
++                const half* sh = svh_d + (size_t)e * D + n;
++                *reinterpret_cast<float4*>(y + (size_t)p * D + n) = make_float4(
++                    v[0] * HAD_SCALE * __half2float(sh[0]),
++                    v[1] * HAD_SCALE * __half2float(sh[1]),
++                    v[2] * HAD_SCALE * __half2float(sh[2]),
++                    v[3] * HAD_SCALE * __half2float(sh[3]));
+             }
+         }
+     }
+diff --git a/zig/kernels/cuda/glm_glue_rows.cuh b/zig/kernels/cuda/glm_glue_rows.cuh
+index d00acb8..f219c34 100644
+--- a/zig/kernels/cuda/glm_glue_rows.cuh
++++ b/zig/kernels/cuda/glm_glue_rows.cuh
+@@ -173,6 +173,36 @@ extern "C" __global__ void tf_glm_combine_bf16_shared(
+   *reinterpret_cast<float4*>(o + 4) = make_float4(a[4], a[5], a[6], a[7]);
+ }
+ 
++// W3-2 (L3a-Exact): bit-exact FP32 combine reading routed FP32 slots 0..(top_k-1) from y via __ldcs (streaming so
++// hot-L2 shared_down output `sy` stays pinned in L2) and adding FP32 `sy` directly (eliminates tf_glm_put_slot).
++// Preserves exact ascending 0..(top_k-1) then top_k FP32 FMA order (memcmp == 0) and `w == 0` guard before loads.
++extern "C" __global__ void tf_glm_combine_f32_shared(
++        const float* y, const float* sy, const float* wts, float* out, int64_t d, int slots, int top_k) {
++  glm_pdl::enter();
++  const int64_t c = ((int64_t)blockIdx.y * blockDim.x + threadIdx.x) * 4;
++  if (c >= d) return;
++  const int64_t r = blockIdx.x;
++  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
++  for (int k = 0; k < top_k; ++k) {
++    const float w = wts[r * slots + k];
++    if (w == 0.0f) continue;
++    const float4 u = __ldcs(reinterpret_cast<const float4*>(y + (r * slots + k) * d + c));
++    a0 = __fmaf_rn(u.x, w, a0);
++    a1 = __fmaf_rn(u.y, w, a1);
++    a2 = __fmaf_rn(u.z, w, a2);
++    a3 = __fmaf_rn(u.w, w, a3);
++  }
++  const float ws = wts[r * slots + top_k];
++  if (ws != 0.0f) {
++    const float4 u = *reinterpret_cast<const float4*>(sy + r * d + c);
++    a0 = __fmaf_rn(u.x, ws, a0);
++    a1 = __fmaf_rn(u.y, ws, a1);
++    a2 = __fmaf_rn(u.z, ws, a2);
++    a3 = __fmaf_rn(u.w, ws, a3);
++  }
++  *reinterpret_cast<float4*>(out + r * d + c) = make_float4(a0, a1, a2, a3);
++}
++
+ // glue._router_sum and qmm._reduce: ks slices of `total` fp32 added in order (fp32 or bf16 out), 8 values a thread.
+ extern "C" __global__ void tf_glm_slice_sum(const float* part, void* out, int64_t total, int ks, int f32) {
+   glm_pdl::enter();
+diff --git a/zig/src/families/glm/cuda_glue.zig b/zig/src/families/glm/cuda_glue.zig
+index 73eb249..808da3b 100644
+--- a/zig/src/families/glm/cuda_glue.zig
++++ b/zig/src/families/glm/cuda_glue.zig
+@@ -38,6 +38,7 @@ pub const Kernels = struct {
+     hc_post: cuda.Function,
+     combine: cuda.Function,
+     combine_bf16_shared: cuda.Function,
++    combine_f32_shared: cuda.Function,
+     slice_sum: cuda.Function,
+     top1: cuda.Function,
+     top1_sums: cuda.Function,
+@@ -232,6 +233,16 @@ pub fn combineBf16Shared(set: Set, stream: cuda.Stream, y: u64, sy: u64, wts: u6
+     try rows8Launch(set.glue.combine_bf16_shared, stream, &a, rows, d, .{ y, sy, out });
+ }
+ 
++/// W3-2 (L3a-Exact) bit-exact FP32 combine: sums routed FP32 slots 0..(top_k-1) from `y` (streaming `__ldcs`) with
++/// FP32 shared `sy` directly, eliminating `tf_glm_put_slot` while preserving exact ascending FP32 FMA order.
++pub fn combineF32Shared(set: Set, stream: cuda.Stream, y: u64, sy: u64, wts: u64, out: u64, rows: usize, d: usize, slots: usize, top_k: usize) !void {
++    if (d % 4 != 0) return error.WidthNotEights;
++    inline for (.{ y, sy, out }) |p| if (p % 16 != 0) return error.RowsUnaligned;
++    var a: cuda.Args = .{};
++    inline for (.{ y, sy, wts, out, i64of(d), cint(slots), cint(top_k) }) |v| a.add(v);
++    try cuda_pdl.launch(set.glue.combine_f32_shared, .{ .grid = .{ .x = @intCast(rows), .y = cdiv(d, 1024) }, .block = .{ .x = 256 } }, stream, &a);
++}
++
+ /// K blocks of the hyper-connection mixing dots (glue.HC_BLOCKS): fixed by the shape, like the router's slices.
+ pub const hc_blocks = 16;
+ 
+diff --git a/zig/src/families/glm/cuda_kv8_test.zig b/zig/src/families/glm/cuda_kv8_test.zig
+index 91eeeef..94a9227 100644
+--- a/zig/src/families/glm/cuda_kv8_test.zig
++++ b/zig/src/families/glm/cuda_kv8_test.zig
+@@ -725,6 +725,7 @@ test "GLM FP8 KV: L3a-2A+ shrinks bp.moe.ey ONLY when every EXL3 MoE layer is pr
+     var ks: glue.Kernels = undefined;
+     recording(&ld, &ks);
+     Rec.arity[kid(ks.combine_bf16_shared)] = 7;
++    Rec.arity[kid(ks.combine_f32_shared)] = 7;
+     Rec.arity[kid(ks.combine)] = 6;
+     const put_slot: cuda.Function = .{ .d = &ld, .handle = @ptrFromInt(99) };
+     const stream: cuda.Stream = .{ .d = &ld, .handle = null };
+@@ -759,21 +760,44 @@ test "GLM FP8 KV: L3a-2A+ shrinks bp.moe.ey ONLY when every EXL3 MoE layer is pr
+     try t.expectEqual(@as(usize, 0), saw_put_slot);
+     try t.expectEqual(@as(usize, 1), saw_cb_sh);
+ 
+-    // Mixed/ineligible layer falls back cleanly to put_slot + FP32 combine
++    // Mixed/ineligible EXL3 layer falls back cleanly to bit-exact FP32 combine_f32_shared (skips put_slot!)
+     Rec.n = 0;
+     try moe.fill(mk, stream, layers[1].ffn.moe, sc, 0x20000, 4096, lo, hi, true, 0xD0000);
+     var saw_put_fb: usize = 0;
+-    var saw_cb_fb: usize = 0;
++    var saw_cb_f32: usize = 0;
+     for (0..Rec.n) |i| {
+         if (Rec.ids[i] == 99) saw_put_fb += 1;
+-        if (Rec.ids[i] == kid(ks.combine)) {
+-            saw_cb_fb += 1;
++        if (Rec.ids[i] == kid(ks.combine_f32_shared)) {
++            saw_cb_f32 += 1;
+             try t.expectEqual(@as(u64, sc.ey + lo * 9 * 4096 * 4), Rec.args[i][0]);
+-            try t.expectEqual(@as(u32, 1), Rec.word(i, 1)); // y_f32 == 1
++            try t.expectEqual(@as(u64, sc.sy + lo * 4096 * 4), Rec.args[i][1]);
++            try t.expectEqual(@as(u64, sc.wts + lo * 9 * 4), Rec.args[i][2]);
++            try t.expectEqual(@as(u64, 0xD0000), Rec.args[i][3]);
++            try t.expectEqual(@as(u64, 4096), Rec.args[i][4]);
++            try t.expectEqual(@as(u32, 9), Rec.word(i, 5));
++            try t.expectEqual(@as(u32, 8), Rec.word(i, 6));
++        }
++    }
++    try t.expectEqual(@as(usize, 0), saw_put_fb);
++    try t.expectEqual(@as(usize, 1), saw_cb_f32);
++
++    // NVFP4 prompt (exl3 == null, bf16_slots == true) keeps stock put_slot + BF16 combine
++    var nvfp4_layer = layers[0].ffn.moe;
++    nvfp4_layer.exl3 = null;
++    Rec.n = 0;
++    try moe.fill(mk, stream, nvfp4_layer, sc, 0x20000, 4096, lo, hi, true, 0xD0000);
++    var saw_put_nv: usize = 0;
++    var saw_cb_nv: usize = 0;
++    for (0..Rec.n) |i| {
++        if (Rec.ids[i] == 99) saw_put_nv += 1;
++        if (Rec.ids[i] == kid(ks.combine)) {
++            saw_cb_nv += 1;
++            try t.expectEqual(@as(u64, sc.ey + lo * 9 * 4096 * 2), Rec.args[i][0]);
++            try t.expectEqual(@as(u32, 0), Rec.word(i, 1)); // y_f32 == 0
+         }
+     }
+-    try t.expectEqual(@as(usize, 1), saw_put_fb);
+-    try t.expectEqual(@as(usize, 1), saw_cb_fb);
++    try t.expectEqual(@as(usize, 1), saw_put_nv);
++    try t.expectEqual(@as(usize, 1), saw_cb_nv);
+ }
+ 
+ test "GLM FP8 KV: W8A8 scratch allocates xq, xa, exceptional only on prefill when enabled and shares across twin" {
+diff --git a/zig/src/families/glm/cuda_moe.zig b/zig/src/families/glm/cuda_moe.zig
+index a417599..9aabe48 100644
+--- a/zig/src/families/glm/cuda_moe.zig
++++ b/zig/src/families/glm/cuda_moe.zig
+@@ -104,6 +104,9 @@ pub fn fill(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_str
+     if (exl3_bf16) {
+         return glue.combineBf16Shared(k.set, stream, s.ey + lo * slots * d * 2, s.sy + lo * d * 4, s.wts + lo * slots * 4, out, n, d, slots, l.top_k);
+     }
++    if (!bf16_slots) {
++        return glue.combineF32Shared(k.set, stream, s.ey + lo * slots * d * 4, s.sy + lo * d * 4, s.wts + lo * slots * 4, out, n, d, slots, l.top_k);
++    }
+     var a: cuda.Args = .{};
+     a.add(s.sy + lo * d * 4);
+     a.add(s.ey + lo * slots * d * eb);
+-- 
+2.43.0
+

@@ -1,0 +1,687 @@
+From 3fcc5d38ca670ba3eac526208699b9229269086c Mon Sep 17 00:00:00 2001
+From: aleka07 <alikhan.amirkhan@gmail.com>
+Date: Sat, 5 Dec 2026 01:56:17 +0500
+Subject: [PATCH 18/34] L1b: split w.draft_head and e.mtp_body to purge dead
+ Layer 45 MTP under DFlash2
+
+---
+ zig/glm_pages_host.zig                        |  3 ++
+ zig/glm_prompt_host.zig                       | 10 +++++
+ zig/glm_snapshot_host.zig                     |  2 +
+ zig/src/families/glm/cuda_engine.zig          | 15 ++++---
+ zig/src/families/glm/cuda_forward.zig         |  2 +-
+ .../families/glm/cuda_kv_shard_pages_test.zig |  1 +
+ zig/src/families/glm/cuda_mtp_load.zig        |  6 +--
+ zig/src/families/glm/cuda_native.zig          |  8 +++-
+ zig/src/families/glm/cuda_pages.zig           | 19 +++++----
+ zig/src/families/glm/cuda_pages_test.zig      | 42 ++++++++++++++++++-
+ zig/src/families/glm/cuda_prompt_pair.zig     |  2 +-
+ zig/src/families/glm/cuda_prompts.zig         |  3 +-
+ zig/src/families/glm/cuda_ranks.zig           |  7 +++-
+ zig/src/families/glm/cuda_ranks_test.zig      |  4 +-
+ zig/src/families/glm/cuda_snapshot_layout.zig |  2 +-
+ zig/src/families/glm/cuda_snapshots.zig       | 10 ++---
+ zig/src/families/glm/cuda_state.zig           | 10 ++++-
+ zig/src/families/glm/cuda_weights.zig         | 14 +++++--
+ zig/src/families/glm/dflash_block.zig         |  2 +-
+ zig/src/families/glm/dflash_load.zig          |  2 +-
+ zig/src/native/cuda_family_memory.zig         |  2 +-
+ zig/test_support/glm_snap_fixture.zig         |  3 +-
+ 22 files changed, 127 insertions(+), 42 deletions(-)
+
+diff --git a/zig/glm_pages_host.zig b/zig/glm_pages_host.zig
+index 42b51d4..7118e87 100644
+--- a/zig/glm_pages_host.zig
++++ b/zig/glm_pages_host.zig
+@@ -80,6 +80,8 @@ const Fixture = struct {
+         f.e.stream = .{ .d = &f.d, .handle = null };
+         f.e.capacity = 4096;
+         f.e.settings = .{};
++        f.e.mtp = true;
++        f.e.mtp_body = true;
+         f.e.seqs = .empty;
+         f.e.images = null;
+         f.e.pages = null;
+@@ -117,6 +119,7 @@ test "GLM pages: TF_KV_SHARE's slot, counted before the pool is made, is the sta
+     try f.prepare();
+     f.e.c = f.e.w.config;
+     f.e.mtp = false;
++    f.e.mtp_body = false;
+     f.e.share_pages = true;
+     const slot = glm.pages.shareSlot(&f.e);
+     f.p = try f.make(1);
+diff --git a/zig/glm_prompt_host.zig b/zig/glm_prompt_host.zig
+index bb44e92..aa0b7e1 100644
+--- a/zig/glm_prompt_host.zig
++++ b/zig/glm_prompt_host.zig
+@@ -65,6 +65,7 @@ const engine = struct {
+         c: struct { hidden: usize = 1 } = .{},
+         hold: struct { ptr: u64 },
+         mtp: bool = true,
++        mtp_body: bool = true,
+         cur: *Seq = undefined,
+         seqs: [32]Seq = @splat(.{}),
+         bp: fw.Buffers,
+@@ -278,10 +279,19 @@ test "GLM structured: prompt rows survive without an MTP head" {
+     var b: Box = .{};
+     var e = b.make();
+     e.mtp = false;
++    e.mtp_body = false;
+     try pass(&e, &.{ .{ .slot = 4, .ids = &.{ 31, 32 } }, .{ .slot = 9, .ids = &.{ 61, 62, 63 } } });
+     try t.expectEqual(@as(u16, 32), held(&e, 4));
+     try t.expectEqual(@as(u16, 63), held(&e, 9));
+     try pass(&e, &.{.{ .slot = 13, .ids = &.{ 81, 82 } }});
+     try t.expectEqual(@as(u16, 32), held(&e, 4));
+     try t.expectEqual(@as(u16, 63), held(&e, 9));
++    // Under DFlash2 (mtp=true, mtp_body=false), Layer 45 MTP body is skipped too
++    var b2: Box = .{};
++    var e2 = b2.make();
++    e2.mtp = true;
++    e2.mtp_body = false;
++    try pass(&e2, &.{.{ .slot = 4, .ids = &.{ 31, 32, 33 } }});
++    try t.expectEqual(@as(usize, 0), e2.seqs[4].st.mtp_len);
++    try t.expectEqual(@as(u16, 33), held(&e2, 4));
+ }
+diff --git a/zig/glm_snapshot_host.zig b/zig/glm_snapshot_host.zig
+index 573d64b..e4c4aa6 100644
+--- a/zig/glm_snapshot_host.zig
++++ b/zig/glm_snapshot_host.zig
+@@ -43,6 +43,7 @@ test "GLM snapshots: a short prefix fits 4 GiB even with a 524288-token configur
+     e.cur = &seq;
+     e.c = w.config;
+     e.mtp = true;
++    e.mtp_body = true;
+     e.capacity = seq.st.capacity;
+     for ([_]u32{ 2048, 34816, 266240 }) |at| {
+         std.debug.print("GLM snapshot sizing rank=0 world=2 at={d} bytes={d} arena={d}\n", .{ at, glm.native.snap_bytes(&e, at), seq.st.arena.buf.len });
+@@ -427,6 +428,7 @@ test "GLM snapshots: 0.3 GiB fits the first default TP2 prefix at 256K but not a
+     e.cur = &seq;
+     e.c = w.config;
+     e.mtp = true;
++    e.mtp_body = true;
+     e.capacity = seq.st.capacity;
+     const minimum = glm.native.snap_min_bytes(&e);
+     const budget: u64 = 322122547;
+diff --git a/zig/src/families/glm/cuda_engine.zig b/zig/src/families/glm/cuda_engine.zig
+index b8353af..25573b6 100644
+--- a/zig/src/families/glm/cuda_engine.zig
++++ b/zig/src/families/glm/cuda_engine.zig
+@@ -92,6 +92,7 @@ pub const Engine = struct {
+     slot: u32 = 0,
+     capacity: usize,
+     mtp: bool,
++    mtp_body: bool, // startup-immutable o.mtp and !o.drafter: physical Layer 45 body loaded and paged
+     heat_gate: heat.Gate, // upstream's bands (off unless set), read before each prompt chunk on the gathered maximum
+     shared_buf: cuda.DeviceBuffer, // one f64 every rank all-reduces to its maximum
+     snaps: std.AutoHashMapUnmanaged(u64, Snap) = .empty, // kept prompt states by id (the same ids on every rank)
+@@ -146,12 +147,14 @@ pub const Engine = struct {
+             program_hash,
+             checkpoint_digest,
+         );
++        const mtp_body = o.mtp and !o.drafter;
+         if (o.vision) |lim| ranks.mediaFingerprint(&fp, lim);
+         fp.mtp += @intFromBool(o.drafter);
++        fp.mtp_body = @intFromBool(mtp_body);
+         try ranks.agree(d, lib, comm, stream, fp, try a.alloc(ranks.Fingerprint, world));
+         try ranks.probeStart(d, lib, comm, stream, o.settings, rank, world);
+         // TF_GLM_KV_SHARD's refusals, alike on every rank from the agreed fingerprint, before anything loads
+-        try kv_shard.refuse(o.settings.kv_shard, .{ .world = world, .kv8 = o.settings.kv8, .pages = o.settings.pages, .mtp_drafts = o.mtp and !o.drafter });
++        try kv_shard.refuse(o.settings.kv_shard, .{ .world = world, .kv8 = o.settings.kv8, .pages = o.settings.pages, .mtp_drafts = mtp_body });
+         const place = mesh_mod.Mesh.init(.{ .tensor = std.math.cast(u32, world) orelse 0 }, std.math.cast(u32, rank) orelse std.math.maxInt(u32)) catch return error.BadRank;
+         const tg = place.group(.tensor);
+         const share = try shard.Share.of(&c, tg.rank, tg.world);
+@@ -172,7 +175,7 @@ pub const Engine = struct {
+         if (o.settings.layers > c.layers) return error.BadLayers;
+         const layers = try a.alloc(u32, if (o.settings.layers > 0) o.settings.layers else c.layers);
+         for (layers, 0..) |*l, i| l.* = @intCast(i);
+-        e.* = .{ .gpa = gpa, .io = io, .heat_gate = .{ .bands = o.settings.heat, .root = @import("cuda_engine_prof.zig").heatRoot() }, .shared_buf = undefined, .d = d, .c = c, .share = share, .spans = spans, .lib = lib, .comm = comm, .mesh = place, .backend = backend, .collective = backend.collective(), .checkpoint_digest = checkpoint_digest, .settings = o.settings, .m = m, .stream = stream, .pieces = pieces, .w = undefined, .capacity = o.capacity, .bp = undefined, .bd = undefined, .bm = undefined, .pairs = undefined, .smp = undefined, .prompt_out = undefined, .mtp = o.mtp };
++        e.* = .{ .gpa = gpa, .io = io, .heat_gate = .{ .bands = o.settings.heat, .root = @import("cuda_engine_prof.zig").heatRoot() }, .shared_buf = undefined, .d = d, .c = c, .share = share, .spans = spans, .lib = lib, .comm = comm, .mesh = place, .backend = backend, .collective = backend.collective(), .checkpoint_digest = checkpoint_digest, .settings = o.settings, .m = m, .stream = stream, .pieces = pieces, .w = undefined, .capacity = o.capacity, .bp = undefined, .bd = undefined, .bm = undefined, .pairs = undefined, .smp = undefined, .prompt_out = undefined, .mtp = o.mtp, .mtp_body = mtp_body };
+         const has_packs = o.settings.dense_bits != 16 or o.settings.head_bits != 16;
+         if (has_packs and !o.settings.tiled) return error.PackedNeedsGlmMm;
+         const Tile = struct {
+@@ -189,7 +192,7 @@ pub const Engine = struct {
+             }
+         };
+         const tiler: Tile = .{ .gpa = gpa, .mk = &e.m.mm, .s = stream, .d = d, .enabled = o.settings.tiled, .dense = o.settings.dense_bits, .head = o.settings.head_bits, .packs = &e.packs };
+-        e.w = try @import("cuda_load_owner.zig").finish(try weights.load(gpa, io, d, stream, e.m.tools(), checkpoint, c, share, layers, o.mtp), tiler, Tile.apply);
++        e.w = try @import("cuda_load_owner.zig").finish(try weights.loadWith(gpa, io, d, stream, e.m.tools(), checkpoint, c, share, layers, mtp_body, o.mtp and (c.mtp > 0 or o.drafter)), tiler, Tile.apply);
+         errdefer e.w.deinit();
+         errdefer {
+             gpa.free(e.packs.ptrs);
+@@ -347,7 +350,7 @@ pub const Engine = struct {
+         if (made) {
+             const q = try e.gpa.create(Seq);
+             errdefer e.gpa.destroy(q);
+-            q.* = .{ .st = try fw.State.initFormat(e.gpa, e.d, &e.w, e.capacity, e.settings.kv8) };
++            q.* = .{ .st = try fw.State.initFormatHead(e.gpa, e.d, &e.w, e.capacity, e.settings.kv8, e.mtp_body) };
+             e.seqs.items[slot] = q;
+         }
+         e.cur = e.seqs.items[slot].?;
+@@ -475,7 +478,7 @@ pub const Engine = struct {
+         if (f.prof) |p| p.mark(e.stream, .draw);
+         if (last) try e.holdPrompt(e.bp.fnormed + (rows - 1) * e.c.hidden * 2);
+         stamp = prof_mod.span(f.prof, e.stream, .mtp);
+-        if (e.mtp) try prompt_solo.mtpRows(e, &f, as_i32);
++        if (e.mtp_body) try prompt_solo.mtpRows(e, &f, as_i32);
+         stamp.end();
+         if (f.prof) |p| p.mark(e.stream, .mtp);
+         stamp = prof_mod.span(f.prof, e.stream, .commit);
+@@ -561,7 +564,7 @@ pub const Engine = struct {
+ 
+     /// decode.draft: the MTP head absorbs the kept rows (committed first) with `follow`, then chains `depth` drafts.
+     pub fn draft(e: *Engine, from_prompt: bool, follow: []const u32, depth: usize, out: []u32, chances: ?[]f64) !void {
+-        if (!e.mtp) return error.NoDraftHead;
++        if (!e.mtp_body) return error.NoDraftHead;
+         if (depth > max_drafts) return error.TooDeep;
+         var one: [1]fw.Rank = undefined;
+         const f = e.view(&e.bm, &one);
+diff --git a/zig/src/families/glm/cuda_forward.zig b/zig/src/families/glm/cuda_forward.zig
+index 5a6f024..3b096c6 100644
+--- a/zig/src/families/glm/cuda_forward.zig
++++ b/zig/src/families/glm/cuda_forward.zig
+@@ -502,7 +502,7 @@ pub const Forward = struct {
+             const b = r.b;
+             try glue.residualAdd(f.set(), f.stream, b.mx + tail, b.mx + tail, b.gathered, rows, D, r.w.share.world);
+             try glue.rmsnorm(f.set(), f.stream, b.mx + (n - 1) * D * 2, D, m.norm, b.fnormed, D, b.fxs, c.eps, 1, D);
+-            if (!b.prefill) try q4.matmul(&f.m.q4, f.stream, b.fnormed, D, b.fxs, m.draft, b.logits, 1);
++            if (!b.prefill) try q4.matmul(&f.m.q4, f.stream, b.fnormed, D, b.fxs, r.w.draft_head orelse return error.NoMtpHead, b.logits, 1);
+         }
+     }
+ 
+diff --git a/zig/src/families/glm/cuda_kv_shard_pages_test.zig b/zig/src/families/glm/cuda_kv_shard_pages_test.zig
+index 1e9a1c6..3578d58 100644
+--- a/zig/src/families/glm/cuda_kv_shard_pages_test.zig
++++ b/zig/src/families/glm/cuda_kv_shard_pages_test.zig
+@@ -96,6 +96,7 @@ const Fake = struct {
+         f.e.images = null;
+         f.e.settings = .{ .kv8 = true, .pages = true, .kv_shard = .{ .on = on } };
+         f.e.mtp = false;
++        f.e.mtp_body = false;
+         f.e.w = undefined;
+         f.e.w.config = .{};
+         f.e.w.share = try shard.Share.of(&f.e.w.config, rank, 2);
+diff --git a/zig/src/families/glm/cuda_mtp_load.zig b/zig/src/families/glm/cuda_mtp_load.zig
+index eb88144..bfa3ae3 100644
+--- a/zig/src/families/glm/cuda_mtp_load.zig
++++ b/zig/src/families/glm/cuda_mtp_load.zig
+@@ -9,8 +9,8 @@ const q4 = @import("cuda_q4.zig");
+ 
+ const prefix = "model.language_model.";
+ 
+-/// weights.load's MTPW: layer `layers` as plain DSA + MoE, norms, eh_proj, draft head from the rank's head rows.
+-pub fn load(L: anytype, head_ck: *core.Checkpoint) !weights.Mtp {
++/// weights.load's MTP body: layer `layers` as plain DSA + MoE, norms, and eh_proj (draft head loads separately).
++pub fn loadBody(L: anytype) !weights.Mtp {
+     const c = &L.w.config;
+     const i = c.layers;
+     const in_norm = try L.norm("layers.{d}.input_layernorm.weight", .{i}, "layers.{d}.in_norm");
+@@ -23,7 +23,7 @@ pub fn load(L: anytype, head_ck: *core.Checkpoint) !weights.Mtp {
+         try L.whole(try L.get("layers.{d}.{s}", .{ i, name }), .bf16);
+         p.* = try L.put("mtp.{s}", .{what});
+     }
+-    return .{ .enorm = out[0], .hnorm = out[1], .eh = out[2], .norm = out[3], .layer = layer_w, .draft = try draft(L, head_ck) };
++    return .{ .enorm = out[0], .hnorm = out[1], .eh = out[2], .norm = out[3], .layer = layer_w };
+ }
+ 
+ /// The draft head's temporary quantizer inputs stay owned until packing completes or its stream drains on error.
+diff --git a/zig/src/families/glm/cuda_native.zig b/zig/src/families/glm/cuda_native.zig
+index b8eada9..8d97d28 100644
+--- a/zig/src/families/glm/cuda_native.zig
++++ b/zig/src/families/glm/cuda_native.zig
+@@ -92,7 +92,7 @@ pub fn attach(p: *anyopaque, streams: u32, pages: usize) !void {
+     const l = own.layout orelse return error.NoPages;
+     // TF_GLM_KV_SHARD: rank 0 refuses one stream (a part would stay idle) and a part too short, before the step
+     try @import("cuda_kv_shard.zig").refusePool(own.e.settings.kv_shard, streams + 1, @import("cuda_kv_shard.zig").Geometry.half(pages), own.e.capacity);
+-    const kept = @import("cuda_kv_host.zig").pagesFor(@import("cuda_state.zig").pageBytes(&own.e.w), own.e.capacity, pages);
++    const kept = @import("cuda_kv_host.zig").pagesFor(@import("cuda_state.zig").pageBytesOf(&own.e.w, false, own.e.mtp_body), own.e.capacity, pages);
+     try own.lanes.x.pool(streams + 1, kept, l.pageBytes());
+     own.e.pages = try pages_mod.Pages.init(own.gpa, own.e, l, streams + 1, kept, true);
+     if (own.e.kvCtx() != null) own.e.kv_ctx.counts = &own.e.pages.?.shard.?.parts.counts; // rank 0's counters
+@@ -162,6 +162,10 @@ pub fn weightShare(a: std.mem.Allocator, io: std.Io, dir: []const u8, total: u64
+     return @intCast(@as(u128, whole) * f[0] / f[1]);
+ }
+ 
++pub fn weightShareFor(a: std.mem.Allocator, io: std.Io, dir: []const u8, total: u64, drafts: bool, drafter: bool) u64 {
++    return weightShare(a, io, dir, total, drafts and !drafter);
++}
++
+ /// Slots for `context` plus a verify window, a multiple of 64 so the sparse pool keeps the AOT set.
+ pub fn capacity(context: usize) usize {
+     return std.mem.alignForward(usize, context + fw.window_rows, 64);
+@@ -340,7 +344,7 @@ fn finishRank(a: OpenArgs) !Loaded {
+     errdefer own.link.deinit();
+     try @import("cuda_prompt_logprobs.zig").prepare(own.e);
+     own.e.snap_setup = .{ .ptr = own, .run = readySnapshots };
+-    try @import("cuda_kv_host.zig").prepare(ctx.d, @import("cuda_state.zig").pageBytes(&own.e.w), own.e.capacity, own.e.w.config.kv_lora * 2);
++    try @import("cuda_kv_host.zig").prepare(ctx.d, @import("cuda_state.zig").pageBytesOf(&own.e.w, false, own.e.mtp_body), own.e.capacity, own.e.w.config.kv_lora * 2);
+     if (p.world > 1) try a.load_cache.finishAfter(.{ io, own.e.checkpoint_digest }, cuda.tp_watch.ready) else a.load_cache.finish();
+     // Rank 0 admits by the smallest room of the ranks; its sizes are the largest (the first ranks take the remainder).
+     const rooms = try gpa.alloc(u64, p.world);
+diff --git a/zig/src/families/glm/cuda_pages.zig b/zig/src/families/glm/cuda_pages.zig
+index 7a2aac4..4aebdce 100644
+--- a/zig/src/families/glm/cuda_pages.zig
++++ b/zig/src/families/glm/cuda_pages.zig
+@@ -22,26 +22,26 @@ pub fn tableLen(capacity: usize) usize {
+ /// GLM-5.3-Flash beside DFlash2), and a stream holds a second (latent) table.
+ pub fn layout(gpa: std.mem.Allocator, e: *const Engine, extra: u64) !kv.Layout {
+     const sharded = e.settings.kv_shard.on;
+-    const fixed = try state.State.pagedBytesFor(gpa, &e.w, e.capacity, tableLen(e.capacity), e.mtp, sharded);
++    const fixed = try state.State.pagedBytesFor(gpa, &e.w, e.capacity, tableLen(e.capacity), e.mtp_body, sharded);
+     // TF_GLM_KV_HOST: a page costs the device only its pooled keys (the pages themselves are in host memory)
+-    const page = if (kv_host.onHost()) state.pkPageBytes(&e.w) else pageBytes(e);
++    const page = if (kv_host.onHost()) state.pkPageBytesOf(&e.w, e.mtp_body) else pageBytes(e);
+     const token = if (sharded) geometry(e).tokenBytes() else page / state.page_rows;
+     return .{ .fixed_bytes = fixed + extra, .token_bytes = token, .page_tokens = state.page_rows, .snap_bytes = 0 };
+ }
+ 
+ /// The sharded page's parts for engine `e`: its DSA layers' latent rows and pooled keys (the MTP head is refused).
+ pub fn geometry(e: *const Engine) kvs.Geometry {
+-    return kvs.Geometry.of(&e.w.config, state.mlaLayers(&e.w) + @intFromBool(e.mtp));
++    return kvs.Geometry.of(&e.w.config, state.mlaLayers(&e.w) + @intFromBool(e.mtp_body));
+ }
+ 
+ /// A page's bytes for engine `e`: its cache format's parts, the target MTP head's only when it is loaded.
+ pub fn pageBytes(e: *const Engine) u64 {
+-    return state.pageBytesOf(&e.w, e.settings.kv8, e.mtp);
++    return state.pageBytesOf(&e.w, e.settings.kv8, e.mtp_body);
+ }
+ 
+ /// A paged sequence of engine `e`'s format on the pages at `at`.
+ fn pagedState(e: *const Engine, at: state.Paged) !fw.State {
+-    return fw.State.initPagedFormat(e.gpa, e.d, &e.w, e.capacity, at, e.settings.kv8, e.mtp);
++    return fw.State.initPagedFormat(e.gpa, e.d, &e.w, e.capacity, at, e.settings.kv8, e.mtp_body);
+ }
+ 
+ /// TF_KV_SHARE: a kept state's slot (`e.share_pages`: its prefix's pages left to the store), at the window's last mark.
+@@ -116,7 +116,7 @@ pub const Pages = struct {
+         if (own == null or own.?.st.table == 0) return error.OwnNotPaged; // slot 0 holds a window, or none was made
+         const p = try gpa.create(Pages);
+         errdefer gpa.destroy(p);
+-        const page = if (kv_host.onHost()) state.pageBytes(&e.w) else l.pageBytes();
++        const page = if (kv_host.onHost()) state.pageBytesOf(&e.w, false, e.mtp_body) else l.pageBytes();
+         const sharded = e.settings.kv_shard.on;
+         p.* = .{ .gpa = gpa, .e = e, .layout = l, .page = page, .pool = try kv.Pool.init(gpa, if (sharded) 0 else pages, page), .arena = null, .leases = &.{}, .used = &.{}, .leader = leader, .poison = poisoned() };
+         errdefer p.pool.deinit();
+@@ -133,9 +133,10 @@ pub const Pages = struct {
+                 p.host = try cuda.HostBuffer.allocMapped(e.d, pages * page);
+                 p.host_ptr = try p.host.?.device();
+             }
+-            p.pk_arena = try cuda.DeviceBuffer.alloc(e.d, pages * state.pkPageBytes(&e.w));
++            const pk_page = state.pkPageBytesOf(&e.w, e.mtp_body);
++            p.pk_arena = try cuda.DeviceBuffer.alloc(e.d, pages * pk_page);
+             try kv_host.prepare(e.d, page, e.capacity, e.w.config.kv_lora * 2); // made before the room was read
+-            std.log.info("kv host: {d} pages ({d} MiB) in pinned host memory, pooled keys {d} MiB on the device", .{ pages, pages * page >> 20, pages * state.pkPageBytes(&e.w) >> 20 });
++            std.log.info("kv host: {d} pages ({d} MiB) in pinned host memory, pooled keys {d} MiB on the device", .{ pages, pages * page >> 20, pages * pk_page >> 20 });
+         }
+         errdefer if (p.host) |*h| h.free();
+         errdefer if (p.shared) |*h| h.close();
+@@ -158,7 +159,7 @@ pub const Pages = struct {
+         var at = if (p.shard) |x| onShard(e, x.keys.?.ptr, x.lat.?.ptr) else on(e, p.base(), page);
+         if (p.pk_arena) |a| {
+             at.pk = a.ptr;
+-            at.pk_page = state.pkPageBytes(&e.w);
++            at.pk_page = state.pkPageBytesOf(&e.w, e.mtp_body);
+         }
+         for (seqs) |*q| {
+             if (q.* != null) return error.SlotTaken; // attach comes before any stream
+diff --git a/zig/src/families/glm/cuda_pages_test.zig b/zig/src/families/glm/cuda_pages_test.zig
+index afd4c39..74d407d 100644
+--- a/zig/src/families/glm/cuda_pages_test.zig
++++ b/zig/src/families/glm/cuda_pages_test.zig
+@@ -90,7 +90,8 @@ const Fake = struct {
+         f.e.pages = null;
+         f.e.images = null;
+         f.e.settings = .{};
+-        f.e.mtp = true; // the target MTP head's part on every page (DFlash2 tests turn it off)
++        f.e.mtp = true; // the target MTP head's part on every page (DFlash2 tests turn mtp_body off)
++        f.e.mtp_body = true;
+         f.e.w = undefined;
+         f.e.w.config = .{};
+         f.e.w.share = try shard.Share.of(&f.e.w.config, 0, 2);
+@@ -542,7 +543,8 @@ test "E4M3 pages beside DFlash2: a page holds each DSA layer's codes, scales and
+     var f: Fake = undefined;
+     try f.init(std.testing.allocator);
+     f.e.settings.kv8 = true;
+-    f.e.mtp = false;
++    f.e.mtp = true;
++    f.e.mtp_body = false;
+     const l = try pages_mod.layout(std.testing.allocator, &f.e, 0);
+     try expectEqual(@as(u64, 512 + 4 + 64), l.token_bytes); // one DSA layer: codes, its scale, pooled keys
+     const p = try f.pool(l, 3, 8, true);
+@@ -590,3 +592,39 @@ test "a request needing more pages opens with the pool's longest reply, not a re
+     try expect(p.pool.idle() and p.pool.census().free == 4);
+     try std.testing.expectError(error.PoolTooSmall, p.open(1, 2049, 10)); // the prompt alone passes the pool's rows
+ }
++
++test "E4M3 pages beside DFlash2: 45-layer GLM-5.3-Flash sharded strides are 2,906,112 / 360,448 B with mtp=true, mtp_body=false" {
++    const gpa = std.testing.allocator;
++    var f: Fake = undefined;
++    try f.init(gpa);
++    var full_layers: [45]weights.Layer = undefined;
++    for (&full_layers, 0..) |*l, i| {
++        l.mixer = if (f.e.w.config.kind(@intCast(i)) == .mla) .{ .mla = undefined } else .{ .kda = undefined };
++    }
++    f.e.w.layers = &full_layers;
++    f.e.settings.kv8 = true;
++    f.e.settings.kv_shard.on = true;
++    f.e.mtp = true; // drafting on (DFlash2)
++    f.e.mtp_body = false; // physical Layer 45 purged
++
++    const g = pages_mod.geometry(&f.e);
++    try expectEqual(@as(usize, 11), g.layers);
++    try expectEqual(@as(u64, 2_906_112), g.latPage());
++    try expectEqual(@as(u64, 360_448), g.keyPage());
++    try expectEqual(@as(u64, 3_542), g.tokenBytes());
++
++    const l = try pages_mod.layout(gpa, &f.e, 0);
++    try expectEqual(@as(u64, 3_542), l.token_bytes);
++    const p = try f.pool(l, 2, 16, true);
++    defer f.deinit(p);
++    const x = p.shard.?;
++    try expectEqual(@as(u64, 2_906_112), x.g.latPage());
++    try expectEqual(@as(u64, 360_448), x.g.keyPage());
++    // Unsharded 11-layer E4M3 page bytes (no MTP layer): 11 * 296,960 = 3,266,560 B (6,380 B/tok)
++    try expectEqual(@as(u64, 3_266_560), pages_mod.pageBytes(&f.e));
++    // Verify slot 0's ownSequence state has head == false and 11 DSA caches
++    const st0 = &f.e.seqs.items[0].?.st;
++    try expect(!st0.head);
++    try expectEqual(@as(usize, 11), st0.caches.len);
++    try expectEqual(@as(usize, 24), st0.rings.len); // 2 * (11 + 1) convention preserved
++}
+diff --git a/zig/src/families/glm/cuda_prompt_pair.zig b/zig/src/families/glm/cuda_prompt_pair.zig
+index bf895cd..fad135e 100644
+--- a/zig/src/families/glm/cuda_prompt_pair.zig
++++ b/zig/src/families/glm/cuda_prompt_pair.zig
+@@ -122,7 +122,7 @@ pub fn prefill(e: *Engine, part: []const u32, start: usize, len: usize, cancel:
+ 
+ /// decode._absorb_rows of a chunk: the MTP head over its next ids `nxt` on its final-norm rows `hidden`.
+ fn mtpRows(e: *Engine, f: *fw.Forward, nxt: []const i32, hidden: u64) !void {
+-    if (!e.mtp or nxt.len == 0) return;
++    if (!e.mtp_body or nxt.len == 0) return;
+     try f.mtp(nxt, &.{hidden});
+     try e.cur.st.setMtpLen(e.stream, e.cur.st.mtp_len + nxt.len);
+ }
+diff --git a/zig/src/families/glm/cuda_prompts.zig b/zig/src/families/glm/cuda_prompts.zig
+index 9310872..62d3a3f 100644
+--- a/zig/src/families/glm/cuda_prompts.zig
++++ b/zig/src/families/glm/cuda_prompts.zig
+@@ -61,7 +61,8 @@ pub fn pass(e: anytype, parts: []const engine.Prompt, firsts: []u32, comptime Fo
+     for (parts, segs[0..parts.len]) |p, g| {
+         one[0] = .{ .w = &e.w, .st = g.st, .b = &e.bp };
+         // decode._absorb_rows; the head's pass writes final-norm row 0, which the hold rows above already copied
+-        if (e.mtp and g.rows > 1) {
++        const run_mtp = if (@hasField(@TypeOf(e.*), "mtp_body")) e.mtp_body else e.mtp;
++        if (run_mtp and g.rows > 1) {
+             try f.mtp(@ptrCast(p.ids[1..]), &.{e.bp.fnormed + g.row0 * D * 2});
+             try g.st.setMtpLen(e.stream, g.st.mtp_len + g.rows - 1);
+         }
+diff --git a/zig/src/families/glm/cuda_ranks.zig b/zig/src/families/glm/cuda_ranks.zig
+index dc761a3..c89dd95 100644
+--- a/zig/src/families/glm/cuda_ranks.zig
++++ b/zig/src/families/glm/cuda_ranks.zig
+@@ -213,7 +213,7 @@ fn wireOpens(get: *const fn ([:0]const u8) ?[]const u8) bool {
+ 
+ /// What every rank must agree on, as bytes the communicator carries.
+ pub const Fingerprint = extern struct {
+-    layout: u32 = 22, // this struct's version (21 had no kv_shard words)
++    layout: u32 = 23, // this struct's version (22 had no mtp_body word)
+     world: u32,
+     rank: u32,
+     kv8: u32 = 0,
+@@ -228,6 +228,7 @@ pub const Fingerprint = extern struct {
+     pair: u32, // TF_GLM_PROMPT_PAIR: rank 0's paired steps need the second chunk's buffers on every rank
+     layers: u32, // TF_GLM_LAYERS (0: all)
+     mtp: u32, // 1: the MTP head loads and runs (drafts on); 2: and DFlash2 (--drafter), whose rounds gather
++    mtp_body: u32 = 0, // 1: physical Layer 45 MTP body loaded & paged (0 with --drafter or --no-drafts)
+     vision: u32 = 0, // --vision's image tokens (0: off): rank 0 sends image rows every rank must hold
+     video_tokens: u32 = 0,
+     max_images: u32 = 0,
+@@ -265,6 +266,7 @@ pub const Fingerprint = extern struct {
+         pair,
+         layers,
+         mtp,
++        mtp_body,
+         vision,
+         video_tokens,
+         max_images,
+@@ -312,6 +314,7 @@ pub const Fingerprint = extern struct {
+             .pair = @intFromBool(s.pair),
+             .layers = s.layers,
+             .mtp = @intFromBool(mtp),
++            .mtp_body = @intFromBool(mtp),
+             .roce_multi = @intFromBool(s.roce_multi),
+             .roce_wide = @intFromBool(s.roce_wide and world >= 3), // two ranks ask by default, so a lone TF_ROCE=1 there is no difference
+             .kv_host = s.kv_host,
+@@ -353,6 +356,7 @@ pub fn mismatch(all: []const Fingerprint) ?Mismatch {
+             "pair",
+             "layers",
+             "mtp",
++            "mtp_body",
+             "vision",
+             "video_tokens",
+             "max_images",
+@@ -479,6 +483,7 @@ fn explain(f: Fingerprint.Field) []const u8 {
+         .pair => "TF_GLM_PROMPT_PAIR",
+         .layers => "TF_GLM_LAYERS",
+         .mtp => "--no-drafts given to some ranks and not others",
++        .mtp_body => "the target MTP body (--drafter or --no-drafts) differs across ranks",
+         .vision => "--vision (or its image tokens) given to some ranks and not others",
+         .video_tokens => "--vision-video-tokens",
+         .max_images => "the image count limit",
+diff --git a/zig/src/families/glm/cuda_ranks_test.zig b/zig/src/families/glm/cuda_ranks_test.zig
+index 4b35e3a..3b9e412 100644
+--- a/zig/src/families/glm/cuda_ranks_test.zig
++++ b/zig/src/families/glm/cuda_ranks_test.zig
+@@ -190,7 +190,7 @@ test "every media limit is part of the ranks' agreement" {
+ test "every scheduling and identity field that differs stops the ranks" {
+     const zero = Fingerprint.of(2, 0, .{}, 8192, true, @splat(0), @splat(0), hashBytes("/same"));
+     const one = Fingerprint.of(2, 1, .{}, 8192, true, @splat(0), @splat(0), hashBytes("/same"));
+-    inline for (.{ "layout", "world", "rank", "pages", "split", "kda_wide", "kda_pad", "kv_live_half", "pieces", "solo", "pair", "layers", "mtp", "vision", "video_tokens", "max_images", "max_videos", "max_frames", "roce_multi", "roce_wide", "kv_host", "capacity", "heat_high", "heat_low", "kv_host_gib" }) |name| {
++    inline for (.{ "layout", "world", "rank", "pages", "split", "kda_wide", "kda_pad", "kv_live_half", "pieces", "solo", "pair", "layers", "mtp", "mtp_body", "vision", "video_tokens", "max_images", "max_videos", "max_frames", "roce_multi", "roce_wide", "kv_host", "capacity", "heat_high", "heat_low", "kv_host_gib" }) |name| {
+         var all = [_]Fingerprint{ zero, one };
+         @field(all[1], name) += 1;
+         try std.testing.expectEqual(@field(Fingerprint.Field, name), mismatch(&all).?.field);
+@@ -613,7 +613,7 @@ test "TF_GLM_KV_SHARD: read with its knobs, refused by name on a typo, and in th
+     const f0 = Fingerprint.of(2, 0, .{}, 8192, true, h0, h0, hashBytes("/c"));
+     try std.testing.expectEqual(@as(u32, 0), f0.kv_shard);
+     try std.testing.expectEqual(@as(u32, 0), f0.kv_shard_check);
+-    try std.testing.expectEqual(@as(u32, 22), f0.layout);
++    try std.testing.expectEqual(@as(u32, 23), f0.layout);
+     var all = [_]Fingerprint{ f0, Fingerprint.of(2, 1, s, 8192, true, h0, h0, hashBytes("/c")) };
+     try std.testing.expectEqual(Mismatch{ .field = .kv_shard, .rank = 1 }, mismatch(&all).?); // on one rank only
+     all[0] = Fingerprint.of(2, 0, s, 8192, true, h0, h0, hashBytes("/c"));
+diff --git a/zig/src/families/glm/cuda_snapshot_layout.zig b/zig/src/families/glm/cuda_snapshot_layout.zig
+index c3297a7..87095db 100644
+--- a/zig/src/families/glm/cuda_snapshot_layout.zig
++++ b/zig/src/families/glm/cuda_snapshot_layout.zig
+@@ -87,7 +87,7 @@ pub const Plan = struct {
+         } else try p.add(st, st.arena.buf.ptr, @intCast(first - st.arena.buf.ptr));
+         for (st.caches, 0..) |x, j| try p.rows(st, c, x, j, at);
+         if (head) |n| {
+-            if (n > st.capacity) return error.SnapshotShape;
++            if (!st.head or n > st.capacity) return error.SnapshotShape;
+             try p.rows(st, c, st.mtp_caches, st.caches.len, n);
+         }
+         if (st.mtp_pos_dev < st.arena.buf.ptr or st.mtp_pos_dev - st.arena.buf.ptr > st.arena.buf.len)
+diff --git a/zig/src/families/glm/cuda_snapshots.zig b/zig/src/families/glm/cuda_snapshots.zig
+index 0ffc03c..f26a532 100644
+--- a/zig/src/families/glm/cuda_snapshots.zig
++++ b/zig/src/families/glm/cuda_snapshots.zig
+@@ -32,7 +32,7 @@ pub fn agree(e: anytype, budget: u64) !void {
+ }
+ 
+ pub fn bytes(e: anytype, at: usize) u64 {
+-    const head: ?usize = if (e.mtp) @min(e.capacity, std.math.add(usize, at, @import("cuda_state.zig").window_rows) catch return std.math.maxInt(u64)) else null;
++    const head: ?usize = if (e.mtp_body) @min(e.capacity, std.math.add(usize, at, @import("cuda_state.zig").window_rows) catch return std.math.maxInt(u64)) else null;
+     // a paged sequence holds its request's rows: its prefix is counted to the capacity, in a window's bytes
+     const n = layout.Plan.size(&e.cur.st, &e.c, e.capacity, at, head, heldPages(e, at)) catch return std.math.maxInt(u64);
+     return pages.rounded(n) catch std.math.maxInt(u64);
+@@ -49,11 +49,11 @@ pub fn keep(e: anytype) !u64 {
+ 
+ pub fn keepAs(e: anytype, id: u64) !void {
+     if (e.snaps.contains(id)) return error.StateKept;
+-    if (e.cur.st.pending != 0 or e.cur.st.mtp_len > e.cur.st.pos + @import("cuda_state.zig").window_rows)
++    if (e.cur.st.pending != 0 or (e.mtp_body and e.cur.st.mtp_len > e.cur.st.pos + @import("cuda_state.zig").window_rows))
+         return error.NotAtMark;
+     const pool = if (e.snap_pages) |*p| p else return error.NoSnapshotCache;
+     const hold = holdOf(e);
+-    const head = if (e.mtp) e.cur.st.mtp_len else null;
++    const head = if (e.mtp_body) e.cur.st.mtp_len else null;
+     const shared = heldPages(e, e.cur.st.pos);
+     // TF_GLM_KV_SHARD: the latent rows on their owner's copy alone; every rank leases the whole state's bytes
+     const own = kv_keep.keepsLatent(hold, e.share.rank);
+@@ -78,7 +78,7 @@ pub fn restore(e: anytype, id: u64) !void {
+     const home: ?u8 = if (e.settings.kv_shard.on) s.home else null;
+     const own = if (home) |h| h == e.share.rank else true; // this rank's copy holds the latent rows
+     // the kept state's own parity picks the half a live-half keep carries; the slot's dead half stays as it is
+-    const plan = try layout.Plan.initSharded(&e.cur.st, &e.c, s.pos, if (e.mtp) s.mtp_len else null, s.shared, s.cur, own);
++    const plan = try layout.Plan.initSharded(&e.cur.st, &e.c, s.pos, if (e.mtp_body) s.mtp_len else null, s.shared, s.cur, own);
+     if (plan.len != s.len) return error.SnapshotSize;
+     errdefer cuda.completion.drain(e.d, e.stream, "a failed GLM snapshot restore did not drain");
+     try pool.moveParts(e.stream, &s.lease, &plan, false, !own or kv_keep.restoresLatent(home, hold, e.share.rank));
+@@ -138,7 +138,7 @@ fn carrySend(e: anytype, s: *const types.Snap, plan: *const layout.Plan) !void {
+ /// piece at a time from the peer into the staging buffer and on into the rows.
+ fn carryRecv(e: anytype, s: *const types.Snap) !void {
+     const stage = (e.kv_stage orelse return error.KvShardRoom).ptr;
+-    const live = try layout.Plan.initSharded(&e.cur.st, &e.c, s.pos, if (e.mtp) s.mtp_len else null, s.shared, s.cur, true);
++    const live = try layout.Plan.initSharded(&e.cur.st, &e.c, s.pos, if (e.mtp_body) s.mtp_len else null, s.shared, s.cur, true);
+     var buf: [layout.Plan.max_parts]usize = undefined;
+     const lens = latentLens(&live, &buf);
+     var part_idx: [layout.Plan.max_parts]usize = undefined;
+diff --git a/zig/src/families/glm/cuda_state.zig b/zig/src/families/glm/cuda_state.zig
+index 41e31d2..c1791f5 100644
+--- a/zig/src/families/glm/cuda_state.zig
++++ b/zig/src/families/glm/cuda_state.zig
+@@ -79,7 +79,11 @@ fn pkCacheBytes(c: anytype) usize {
+ }
+ 
+ pub fn pkPageBytes(w: *const weights.Weights) u64 {
+-    return (mlaLayers(w) + 1) * pkCacheBytes(&w.config);
++    return pkPageBytesOf(w, true);
++}
++
++pub fn pkPageBytesOf(w: *const weights.Weights, head: bool) u64 {
++    return (mlaLayers(w) + @intFromBool(head)) * pkCacheBytes(&w.config);
+ }
+ 
+ /// A page's bytes: every DSA layer's part, then the MTP layer's (13,056 a row on GLM-5.3-Flash).
+@@ -441,6 +445,10 @@ pub const State = struct {
+         return make(gpa, d, w, capacity, kv8, null, true);
+     }
+ 
++    pub fn initFormatHead(gpa: std.mem.Allocator, d: *const cuda.Driver, w: *const weights.Weights, capacity: usize, kv8: bool, head: bool) !State {
++        return make(gpa, d, w, capacity, kv8, null, head);
++    }
++
+     /// A sequence whose latent rows and pooled keys are pages of `p`; it holds no rows until a stream maps some.
+     pub fn initPaged(gpa: std.mem.Allocator, d: *const cuda.Driver, w: *const weights.Weights, capacity: usize, p: Paged) !State {
+         return make(gpa, d, w, capacity, false, p, true);
+diff --git a/zig/src/families/glm/cuda_weights.zig b/zig/src/families/glm/cuda_weights.zig
+index fe26790..286ae9f 100644
+--- a/zig/src/families/glm/cuda_weights.zig
++++ b/zig/src/families/glm/cuda_weights.zig
+@@ -26,8 +26,8 @@ pub const Mixer = union(cfg.Kind) { kda: kda_block.Layer, mla: dsa_block.Layer }
+ pub const Ffn = union(enum) { dense: mlp.Layer, moe: moe.Layer };
+ pub const Layer = struct { index: u32, attn_hc: Hc, ffn_hc: Hc, in_norm: glue.Norm, post_norm: glue.Norm, mixer: Mixer, ffn: Ffn };
+ 
+-/// The MTP head (weights.MTPW): norms, eh_proj, a DSA + MoE layer (NVFP4 experts), shared_head.norm, 4-bit draft head.
+-pub const Mtp = struct { enorm: u64, hnorm: u64, eh: u64, norm: u64, layer: Layer, draft: q4.Q4 };
++/// The MTP head body (weights.MTPW without the 4-bit draft head): norms, eh_proj, DSA + MoE layer 45.
++pub const Mtp = struct { enorm: u64, hnorm: u64, eh: u64, norm: u64, layer: Layer };
+ 
+ /// The kernels a load runs: affine4_pack's tf_pack_dense, the FP8 lane, and the MTP head's quantizers and 4-bit tiling.
+ pub const Tools = struct { pack_dense: cuda.Function, lane: *const cuda.qmmf.Lane, quant: ?*const quant.Kernels = null, q4: ?*const q4.Kernels = null };
+@@ -43,6 +43,7 @@ pub const Weights = struct {
+     norm: glue.Norm = .{ .bf16 = 0 },
+     head: projection.Proj = .{ .bf16 = 0 }, // [share.vocab][dims]: bf16, or MXFP8 for the lane
+     mtp: ?Mtp = null,
++    draft_head: ?q4.Q4 = null,
+     buffers: std.ArrayList(cuda.DeviceBuffer) = .empty,
+     named: std.ArrayList(Named) = .empty,
+ 
+@@ -533,6 +534,12 @@ fn recipeTable(r: *const core.modelopt.Recipes) ?*const core.modelopt.Recipes {
+ 
+ /// weights.load without the MTP head: embedding, layers, final norm, the rank's head rows (bf16, MXFP8); `pack_dense`.
+ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, stream: cuda.Stream, tools: Tools, dir: []const u8, c: cfg.Config, share: shard.Share, layers: []const u32, with_mtp: bool) !Weights {
++    return loadWith(gpa, io, d, stream, tools, dir, c, share, layers, with_mtp, with_mtp and c.mtp > 0);
++}
++
++/// `load` with independent control of the Layer 45 MTP body (`with_mtp_body`) and 4-bit draft head (`with_draft_head`).
++/// Under DFlash2, `with_mtp_body = false` skips loading Layer 45's 288 routed experts + DSA + eh_proj while keeping `draft_head`.
++pub fn loadWith(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, stream: cuda.Stream, tools: Tools, dir: []const u8, c: cfg.Config, share: shard.Share, layers: []const u32, with_mtp_body: bool, with_draft_head: bool) !Weights {
+     var w: Weights = .{ .gpa = gpa, .config = c, .share = share };
+     errdefer w.deinit();
+     var ck = try core.Checkpoint.openModelPrefix(gpa, io, dir, prefix);
+@@ -552,7 +559,8 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, stream: c
+     w.norm = try L.norm("norm.weight", .{}, "norm");
+     const vocab: formats.Part = .{ .rel = "lm_head", .rows = .{ share.vocab.lo, share.vocab.hi } };
+     w.head = try formats.cut(&L, &head_ck, &.{"lm_head"}, &.{vocab}, &.{ .bf16, .mxfp8 }, "head", .{});
+-    if (with_mtp and c.mtp > 0) w.mtp = try @import("cuda_mtp_load.zig").load(&L, &head_ck);
++    if (with_mtp_body and c.mtp > 0) w.mtp = try @import("cuda_mtp_load.zig").loadBody(&L);
++    if (with_draft_head) w.draft_head = try @import("cuda_mtp_load.zig").draft(&L, &head_ck);
+     return w;
+ }
+ 
+diff --git a/zig/src/families/glm/dflash_block.zig b/zig/src/families/glm/dflash_block.zig
+index db958a3..34fe235 100644
+--- a/zig/src/families/glm/dflash_block.zig
++++ b/zig/src/families/glm/dflash_block.zig
+@@ -160,7 +160,7 @@ pub fn pass(dr: *Drafter, e: anytype, S: usize, rank0: bool) !void {
+     }
+     // every row through the drafts' 4-bit head (this rank's vocabulary), its 16 best, gathered; rank 0's projections
+     try glue.rmsnorm(set(e), e.stream, dr.x, D, dr.norm, dr.hn, D, dr.xs, df.EPS, M, D);
+-    const head = e.w.mtp.?.draft;
++    const head = e.w.draft_head.?;
+     var r0: usize = 0;
+     while (r0 < M) : (r0 += 16) {
+         const rows = @min(16, M - r0);
+diff --git a/zig/src/families/glm/dflash_load.zig b/zig/src/families/glm/dflash_load.zig
+index a209657..4a9a84b 100644
+--- a/zig/src/families/glm/dflash_load.zig
++++ b/zig/src/families/glm/dflash_load.zig
+@@ -128,7 +128,7 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, e: anytype, dir: []const u8, ran
+     try checkConfig(gpa, io, dir);
+     const checkpoint_digest = try core.checkpoint_identity.fullIdentity(gpa, io, dir);
+     const d = e.d;
+-    const head = (e.w.mtp orelse return error.DrafterNeedsDraftHead).draft;
++    const head = e.w.draft_head orelse return error.DrafterNeedsDraftHead;
+     const path = try std.fs.path.join(gpa, &.{ dir, "model.safetensors" });
+     defer gpa.free(path);
+     const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+diff --git a/zig/src/native/cuda_family_memory.zig b/zig/src/native/cuda_family_memory.zig
+index 56db251..8ab5385 100644
+--- a/zig/src/native/cuda_family_memory.zig
++++ b/zig/src/native/cuda_family_memory.zig
+@@ -61,7 +61,7 @@ pub fn weights(comptime F: type, a: Allocator, io: std.Io, o: api.Open, problem:
+         problem.* = try std.fmt.allocPrint(a, "cannot estimate checkpoint weight files ({s}); refusing CUDA admission", .{@errorName(err)});
+         return null;
+     };
+-    const text = if (@hasDecl(F, "placementWeightBytes")) try F.placementWeightBytes(a, io, o.dir, o.tp, o.rank, o.drafts) else if (@hasDecl(F, "weightShare")) share(F, a, io, o.dir, whole, o.drafts) catch |err| {
++    const text = if (@hasDecl(F, "placementWeightBytes")) try F.placementWeightBytes(a, io, o.dir, o.tp, o.rank, o.drafts) else if (@hasDecl(F, "weightShareFor")) F.weightShareFor(a, io, o.dir, whole, o.drafts, o.drafter != null) else if (@hasDecl(F, "weightShare")) share(F, a, io, o.dir, whole, o.drafts) catch |err| {
+         problem.* = (if (@hasDecl(F, "explains_open")) F.explain(null, err) else null) orelse try std.fmt.allocPrint(a, "cannot size this rank's weights ({s})", .{@errorName(err)});
+         return null;
+     } else whole;
+diff --git a/zig/test_support/glm_snap_fixture.zig b/zig/test_support/glm_snap_fixture.zig
+index 8490e04..d4e9c0c 100644
+--- a/zig/test_support/glm_snap_fixture.zig
++++ b/zig/test_support/glm_snap_fixture.zig
+@@ -30,6 +30,7 @@ pub const Fixture = struct {
+         f.e.share = w.share;
+         f.e.capacity = f.seq.st.capacity;
+         f.e.mtp = mtp;
++        f.e.mtp_body = mtp;
+         f.e.snaps = .empty;
+         f.e.snap_pages = null;
+         f.e.snap_setup = null;
+@@ -65,7 +66,7 @@ pub const Fixture = struct {
+         try same(s, expected, s.save_g, s.kda_layers * 8 * s.heads * 128 * 4);
+         try same(s, expected, s.save_b, s.kda_layers * 8 * s.heads * 4);
+         for (s.caches, 0..) |c, j| try f.expectCache(expected, c, j, at);
+-        if (f.e.mtp) try f.expectCache(expected, s.mtp_caches, s.caches.len, head);
++        if (f.e.mtp_body) try f.expectCache(expected, s.mtp_caches, s.caches.len, head);
+         try same(s, expected, s.mtp_pos_dev, 4);
+         try same(s, expected, s.prompt_hidden, f.e.c.hidden * 2);
+     }
+-- 
+2.43.0
+

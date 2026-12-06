@@ -1,0 +1,164 @@
+From f9069a69e9ac575b201b8564bfd8e11812b71bd9 Mon Sep 17 00:00:00 2001
+From: aleka07 <alikhan.amirkhan@gmail.com>
+Date: Sat, 5 Dec 2026 06:08:38 +0500
+Subject: [PATCH 34/34] W3-5: refuse distributed TF_GLM_W8A8=1 (world > 1) and
+ guard solo passes on non-twin KV shard room
+
+---
+ zig/glm_prompt_host.zig                   | 17 +++++++++++++++
+ zig/src/families/glm/cuda_engine.zig      |  2 ++
+ zig/src/families/glm/cuda_native.zig      |  1 +
+ zig/src/families/glm/cuda_prompt_solo.zig | 25 ++++++++++++++++++++++-
+ zig/src/families/glm/cuda_ranks.zig       | 11 ++++++++++
+ zig/src/families/glm/cuda_ranks_test.zig  |  4 ++++
+ 6 files changed, 59 insertions(+), 1 deletion(-)
+
+diff --git a/zig/glm_prompt_host.zig b/zig/glm_prompt_host.zig
+index aa0b7e1..b171755 100644
+--- a/zig/glm_prompt_host.zig
++++ b/zig/glm_prompt_host.zig
+@@ -295,3 +295,20 @@ test "GLM structured: prompt rows survive without an MTP head" {
+     try t.expectEqual(@as(usize, 0), e2.seqs[4].st.mtp_len);
+     try t.expectEqual(@as(u16, 33), held(&e2, 4));
+ }
++
++test "GLM prompt workflow: W8A8 refused for TP world > 1 and solo passes guarded on non-twin KV shard room" {
++    try glm.ranks.refuseW8a8(.{ .w8a8 = false }, 2);
++    try glm.ranks.refuseW8a8(.{ .w8a8 = true }, 1);
++    try t.expectError(error.W8a8UnsupportedDistributed, glm.ranks.refuseW8a8(.{ .w8a8 = true }, 2));
++    try t.expectError(error.W8a8UnsupportedDistributed, glm.ranks.refuseW8a8(.{ .w8a8 = true }, 4));
++
++    const solo = glm.prompt_solo;
++    const Hold = glm.kv_shard.Hold;
++    try t.expect(solo.kvRoomFits(null, false, 0, 4096));
++    try t.expect(solo.kvRoomFits(null, true, 2048, 4096));
++    try t.expect(solo.kvRoomFits(Hold{ .owner = 0, .twin = true }, true, 2048, 4096));
++    try t.expect(!solo.kvRoomFits(Hold{ .owner = 0, .twin = false }, true, 2048, 4096));
++    try t.expect(!solo.kvRoomFits(Hold{ .owner = 1, .twin = false }, true, 2048, 2049));
++    try t.expect(solo.kvRoomFits(Hold{ .owner = 1, .twin = false }, true, 2048, 2048));
++    try t.expect(solo.kvRoomFits(Hold{ .owner = 0, .twin = false }, true, 4096, 4096));
++}
+diff --git a/zig/src/families/glm/cuda_engine.zig b/zig/src/families/glm/cuda_engine.zig
+index 67f4239..21daff8 100644
+--- a/zig/src/families/glm/cuda_engine.zig
++++ b/zig/src/families/glm/cuda_engine.zig
+@@ -155,6 +155,8 @@ pub const Engine = struct {
+         try ranks.probeStart(d, lib, comm, stream, o.settings, rank, world);
+         // TF_GLM_KV_SHARD's refusals, alike on every rank from the agreed fingerprint, before anything loads
+         try kv_shard.refuse(o.settings.kv_shard, .{ .world = world, .kv8 = o.settings.kv8, .pages = o.settings.pages, .mtp_drafts = mtp_body });
++        // TF_GLM_W8A8=1 is single-rank only until non-finite quantizer latches are cross-rank synchronized
++        try ranks.refuseW8a8(o.settings, world);
+         const place = mesh_mod.Mesh.init(.{ .tensor = std.math.cast(u32, world) orelse 0 }, std.math.cast(u32, rank) orelse std.math.maxInt(u32)) catch return error.BadRank;
+         const tg = place.group(.tensor);
+         const share = try shard.Share.of(&c, tg.rank, tg.world);
+diff --git a/zig/src/families/glm/cuda_native.zig b/zig/src/families/glm/cuda_native.zig
+index 91dbf24..2f89ed0 100644
+--- a/zig/src/families/glm/cuda_native.zig
++++ b/zig/src/families/glm/cuda_native.zig
+@@ -215,6 +215,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+         return err;
+     };
+     try @import("cuda_roce_multi.zig").validate(p.world, p.rank, set.roce_multi);
++    try ranks.refuseW8a8(set, p.world);
+     set.kv8 = o.kv8;
+     if (share_mod.moved((@import("sys").environment.Process{}).get("TF_GLM_KV_SHARE") orelse "")) return error.GlmKvShareMoved; // before any rank opens
+     const share_snaps = try kp.sharing();
+diff --git a/zig/src/families/glm/cuda_prompt_solo.zig b/zig/src/families/glm/cuda_prompt_solo.zig
+index 0c3395e..b5c78d2 100644
+--- a/zig/src/families/glm/cuda_prompt_solo.zig
++++ b/zig/src/families/glm/cuda_prompt_solo.zig
+@@ -2,6 +2,7 @@
+ const std = @import("std");
+ const fw = @import("cuda_forward.zig");
+ const engine = @import("cuda_engine.zig");
++const kv_shard = @import("cuda_kv_shard.zig");
+ const Engine = engine.Engine;
+ 
+ /// Whether a stream besides `s` is past its prompt pass (a lane with no fill): a solo pass would hold up its rounds.
+@@ -30,19 +31,32 @@ fn rowsAt(start: usize, len: usize) usize {
+     return @min(len - start, fw.solo_rows);
+ }
+ 
++/// Whether a KV-sharded stream's hold has room for a `rows`-row solo pass:
++/// unsharded (`hold == null`) or twinned (`h.twin`) prompts attend locally without `kv_room`;
++/// a non-twin sharded prompt exchanges `rows` through `kv_room` (`e.kv_ctx.rows`), so it must fit.
++pub fn kvRoomFits(hold: ?kv_shard.Hold, kv_shard_on: bool, kv_rows: usize, rows: usize) bool {
++    if (!kv_shard_on) return true;
++    const h = hold orelse return true;
++    if (h.twin) return true;
++    return rows <= kv_rows;
++}
++
+ /// Rank 0's choice for the step at `start`; not beside what reads a chunk's rows, nor with request starts (cut there).
+ pub fn at(e: *const Engine, start: usize, len: usize, from: ?engine.Resume, marks: ?engine.Marks) bool {
+     if (e.bp.rows < fw.solo_rows or e.prompt_logprobs != null or e.prompt_profs[3] != null or e.cur.cuts.items.len > 0) return false;
+     if (e.images) |v| if (v.rowCount() > 0) return false;
+     if (!takesTwo(start, len, if (marks) |m| m.at else &.{})) return false;
++    const rows = rowsAt(start, len);
++    if (!kvRoomFits(e.cur.st.hold, e.settings.kv_shard.on, if (e.kv_room != null) e.kv_ctx.rows else 0, rows)) return false;
+     // a resumed step restores its kept state, and the rings' base, after this choice
+     const base = if (from) |r| (e.snaps.get(r.id) orelse return false).bases[0] else e.cur.st.base;
+-    return ringsAgree(base, e.cur.st.ring_rows, start, rowsAt(start, len));
++    return ringsAgree(base, e.cur.st.ring_rows, start, rows);
+ }
+ 
+ /// Whether a pass of `rows` past a chunk may run: `at`'s rule on every rank, its kept state restored.
+ pub fn allowed(e: *const Engine, start: usize, rows: usize) bool {
+     if (e.bp.rows < rows or e.prompt_logprobs != null or e.cur.cuts.items.len > 0) return false;
++    if (!kvRoomFits(e.cur.st.hold, e.settings.kv_shard.on, if (e.kv_room != null) e.kv_ctx.rows else 0, rows)) return false;
+     return ringsAgree(e.cur.st.base, e.cur.st.ring_rows, start, rows);
+ }
+ 
+@@ -85,3 +99,12 @@ test "a solo pass fits a whole ring once it rebases, and its buffers only when a
+     try std.testing.expectEqual(@as(usize, fw.prefill_rows), bufferRows(false));
+     try std.testing.expectEqual(@as(usize, fw.solo_rows), bufferRows(true));
+ }
++
++test "a solo pass stays within kv_room when KV_SHARD lacks a prompt twin" {
++    try std.testing.expect(kvRoomFits(null, false, 0, fw.solo_rows));
++    try std.testing.expect(kvRoomFits(null, true, fw.prefill_rows, fw.solo_rows));
++    try std.testing.expect(kvRoomFits(.{ .owner = 0, .twin = true }, true, fw.prefill_rows, fw.solo_rows));
++    try std.testing.expect(!kvRoomFits(.{ .owner = 0, .twin = false }, true, fw.prefill_rows, fw.solo_rows));
++    try std.testing.expect(!kvRoomFits(.{ .owner = 1, .twin = false }, true, fw.prefill_rows, fw.prefill_rows + 1));
++    try std.testing.expect(kvRoomFits(.{ .owner = 1, .twin = false }, true, fw.prefill_rows, fw.prefill_rows));
++}
+diff --git a/zig/src/families/glm/cuda_ranks.zig b/zig/src/families/glm/cuda_ranks.zig
+index 3243b68..be6ceed 100644
+--- a/zig/src/families/glm/cuda_ranks.zig
++++ b/zig/src/families/glm/cuda_ranks.zig
+@@ -269,6 +269,17 @@ pub fn ownRoce(s: Settings, world: usize) bool {
+     return !(s.roce_multi and world >= 3);
+ }
+ 
++/// Refuses opt-in W8A8 prompt GEMMs for distributed TP worlds: `checkW8a8` inspects each rank's
++/// local non-finite quantizer latch without cross-rank consensus, so `world > 1` could split collectives.
++pub fn refuseW8a8(s: Settings, world: usize) error{W8a8UnsupportedDistributed}!void {
++    if (s.w8a8 and world > 1) {
++        if (!@import("builtin").is_test) {
++            std.log.err("TF_GLM_W8A8=1 is unsupported for TP world > 1 (world={d}); set TF_GLM_W8A8=0", .{world});
++        }
++        return error.W8a8UnsupportedDistributed;
++    }
++}
++
+ /// Whether TF_GLM_ROCE_MULTI's wire opens at TF_GLM_WORLD: three ranks or more (cuda_roce_multi); TP=2 stays on NCCL.
+ fn wireOpens(get: *const fn ([:0]const u8) ?[]const u8) bool {
+     const v = get("TF_GLM_WORLD") orelse return false;
+diff --git a/zig/src/families/glm/cuda_ranks_test.zig b/zig/src/families/glm/cuda_ranks_test.zig
+index 83ae172..0efe3d6 100644
+--- a/zig/src/families/glm/cuda_ranks_test.zig
++++ b/zig/src/families/glm/cuda_ranks_test.zig
+@@ -254,6 +254,10 @@ test "TF_GLM_W8A8: off by default, 0 or 1, requires TF_GLM_MM=1, bad value refus
+     try std.testing.expectEqualStrings("TF_GLM_W8A8: 0 or 1", problem);
+     try std.testing.expectError(error.BadSetting, Settings.read(&Env.no_mm, &problem));
+     try std.testing.expectEqualStrings("TF_GLM_W8A8=1 requires TF_GLM_MM=1", problem);
++    try ranks.refuseW8a8(.{ .w8a8 = false }, 2);
++    try ranks.refuseW8a8(.{ .w8a8 = true }, 1);
++    try std.testing.expectError(error.W8a8UnsupportedDistributed, ranks.refuseW8a8(.{ .w8a8 = true }, 2));
++    try std.testing.expectError(error.W8a8UnsupportedDistributed, ranks.refuseW8a8(.{ .w8a8 = true }, 4));
+ }
+ 
+ test "TF_GLM_KDA_WY: off by default, 0 or 1, bad value refused" {
+-- 
+2.43.0
+

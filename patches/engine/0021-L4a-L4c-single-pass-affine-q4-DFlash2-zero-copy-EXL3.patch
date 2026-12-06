@@ -1,0 +1,873 @@
+From aecdc8098887def3cfc666f32c3f565414015c76 Mon Sep 17 00:00:00 2001
+From: aleka07 <alikhan.amirkhan@gmail.com>
+Date: Sat, 5 Dec 2026 02:14:12 +0500
+Subject: [PATCH 21/34] L4a+L4c: single-pass affine q4 DFlash2, zero-copy EXL3
+ decode, trim L2PF site f
+
+---
+ zig/glm_dflash_host.zig                     |   4 +-
+ zig/glm_exl3_prompt_host.zig                |  46 ++++++-
+ zig/kernels/cuda/exl3_experts.cu            |  23 +++-
+ zig/kernels/cuda/exl3_grouped.cuh           |  50 ++++----
+ zig/kernels/cuda/qmm_group.cu               |  10 ++
+ zig/src/cuda/exl3_experts.zig               | 125 +++++++++++++++++---
+ zig/src/families/glm/cuda_exl3.zig          |  24 ++--
+ zig/src/families/glm/cuda_exl3_test.zig     |   6 +-
+ zig/src/families/glm/cuda_l2pf.zig          |  13 +-
+ zig/src/families/glm/cuda_mtp_load_test.zig |   2 +-
+ zig/src/families/glm/cuda_q4.zig            |  70 +++++++++--
+ zig/src/families/glm/dflash.zig             |   4 +-
+ zig/src/families/glm/dflash_block.zig       |  19 +--
+ zig/src/families/glm/dflash_load.zig        |  11 +-
+ 14 files changed, 294 insertions(+), 113 deletions(-)
+
+diff --git a/zig/glm_dflash_host.zig b/zig/glm_dflash_host.zig
+index e8f8984..cafacc6 100644
+--- a/zig/glm_dflash_host.zig
++++ b/zig/glm_dflash_host.zig
+@@ -19,8 +19,8 @@ test "glm dflash: the raw scratch holds every 4-bit linear's words, scales and b
+     var short: usize = 0;
+     for (1..17) |world| for ([_]bool{ false, true }) |wide| {
+         const ff = df.mlpSplit(world, wide).ff;
+-        // dflash_load's 4-bit linears, rows by columns: qkv, kv, o, gate and up, the kernel projections, fc
+-        const linears = [_][2]usize{ .{ df.QKV, df.D }, .{ 2 * df.KVW, df.D }, .{ df.D, df.D }, .{ 2 * ff, df.D }, .{ df.KVW, df.D }, .{ df.D, 5 * df.D } };
++        // dflash_load's 4-bit linears, rows by columns: qkv, kv, o, gate and up, down, the kernel projections, fc
++        const linears = [_][2]usize{ .{ df.QKV, df.D }, .{ 2 * df.KVW, df.D }, .{ df.D, df.D }, .{ 2 * ff, df.D }, .{ df.D, ff }, .{ df.KVW, df.D }, .{ df.D, 5 * df.D } };
+         for (linears) |shape| {
+             const nk = shape[0] * shape[1];
+             const need = std.mem.alignForward(usize, nk / 2, 256) + std.mem.alignForward(usize, nk / 32, 256) + nk / 32;
+diff --git a/zig/glm_exl3_prompt_host.zig b/zig/glm_exl3_prompt_host.zig
+index 2dd3eb8..95d705e 100644
+--- a/zig/glm_exl3_prompt_host.zig
++++ b/zig/glm_exl3_prompt_host.zig
+@@ -10,6 +10,13 @@ const Record = struct {
+     var up: usize = 0;
+     var down: usize = 0;
+     var decode: usize = 0;
++    var rot_shared: usize = 0;
++    var rot_full: usize = 0;
++    var grouped_k8: usize = 0;
++    var grouped_k8_shx: usize = 0;
++    var decode_outputs: [16]u64 = undefined;
++    var decode_slots: [16]i32 = undefined;
++    var decode_combines: usize = 0;
+     var pairs: [16]i32 = undefined;
+     var experts: [16]i32 = undefined;
+     var divisor: [16]i32 = undefined;
+@@ -22,6 +29,11 @@ const Record = struct {
+         up = 0;
+         down = 0;
+         decode = 0;
++        rot_shared = 0;
++        rot_full = 0;
++        grouped_k8 = 0;
++        grouped_k8_shx = 0;
++        decode_combines = 0;
+         routes = 0;
+     }
+     fn arg(comptime T: type, args: ?[*]?*anyopaque, index: usize) T {
+@@ -38,6 +50,8 @@ const Record = struct {
+                 experts[routes] = arg(i32, args, 2);
+                 routes += 1;
+             },
++            5 => rot_full += 1,
++            6 => rot_shared += 1,
+             7 => {
+                 divisor[up] = arg(i32, args, 13);
+                 up += 1;
+@@ -48,6 +62,13 @@ const Record = struct {
+                 down += 1;
+             },
+             9 => decode += 1,
++            14 => {
++                decode_outputs[decode_combines] = arg(u64, args, 3);
++                decode_slots[decode_combines] = arg(i32, args, 10);
++                decode_combines += 1;
++            },
++            23 => grouped_k8 += 1,
++            25 => grouped_k8_shx += 1,
+             else => {},
+         }
+         return 0;
+@@ -65,6 +86,9 @@ fn run(rows: usize, prompt: bool, shared: bool, count: usize) !void {
+     var k: glm.exl3.Kernels = undefined;
+     inline for (.{ "group", "rot_in", "gateup", "down_combine" }, .{ 9, 5, 13, 14 }) |field, id| @field(k, field) = Record.function(&d, id);
+     k.grouped = .{ Record.function(&d, 10), Record.function(&d, 11), Record.function(&d, 12) };
++    k.grouped_mcg_k8 = Record.function(&d, 23);
++    k.grouped_mcg_shx = Record.function(&d, 24);
++    k.grouped_mcg_k8_shx = Record.function(&d, 25);
+     k.prompt = .{ .rotate = Record.function(&d, 6), .gateup = Record.function(&d, 7), .down = Record.function(&d, 8), .gateup_k6 = Record.function(&d, 21), .down_k6 = Record.function(&d, 22) };
+     var ek: glm.experts.Kernels = undefined;
+     inline for (.{ "plan_small", "plan_rows", "plan_rank", "plan_offsets", "plan_scatter", "plan_rank_rows", "plan_scatter_rows" }, .{ 1, 18, 2, 3, 4, 19, 20 }) |field, id| @field(ek.router, field) = Record.function(&d, id);
+@@ -94,12 +118,28 @@ test "GLM EXL3 prompt: a whole pass makes one expert call and no 2D copies" {
+     };
+ }
+ 
+-test "GLM EXL3 prompt: decode retains compact 1024-row calls" {
+-    try run(2048, false, false, 288);
+-    try t.expectEqual(@as(usize, 4), Record.copies);
++test "GLM EXL3 prompt: decode runs zero-copy slots=9 directly into ey with specialized k8 and shx kernels" {
++    try run(2048, false, true, 288);
++    try t.expectEqual(@as(usize, 0), Record.copies);
+     try t.expectEqual(@as(usize, 2), Record.decode);
++    try t.expectEqual(@as(usize, 2), Record.rot_shared);
++    try t.expectEqual(@as(usize, 0), Record.rot_full);
++    try t.expectEqual(@as(usize, 2), Record.grouped_k8_shx);
++    try t.expectEqual(@as(usize, 2), Record.grouped_k8);
++    try t.expectEqual(@as(usize, 2), Record.decode_combines);
++    try t.expectEqual(@as(i32, 9), Record.decode_slots[0]);
++    try t.expectEqual(@as(u64, 0x400000000), Record.decode_outputs[0]);
++    try t.expectEqual(@as(u64, 0x400000000 + 1024 * 9 * 512 * 4), Record.decode_outputs[1]);
+     try t.expectEqual(@as(usize, 0), Record.up);
+     try t.expectEqual(@as(usize, 0), Record.down);
++
++    try run(2048, false, false, 288);
++    try t.expectEqual(@as(usize, 0), Record.copies);
++    try t.expectEqual(@as(usize, 2), Record.decode);
++    try t.expectEqual(@as(usize, 0), Record.rot_shared);
++    try t.expectEqual(@as(usize, 2), Record.rot_full);
++    try t.expectEqual(@as(usize, 0), Record.grouped_k8_shx);
++    try t.expectEqual(@as(usize, 4), Record.grouped_k8);
+ }
+ 
+ test "GLM EXL3 prompt: the direct shared-id route refuses an overflowing expert table before launch" {
+diff --git a/zig/kernels/cuda/exl3_experts.cu b/zig/kernels/cuda/exl3_experts.cu
+index 4ed09fe..5cc401e 100644
+--- a/zig/kernels/cuda/exl3_experts.cu
++++ b/zig/kernels/cuda/exl3_experts.cu
+@@ -29,6 +29,18 @@ extern "C" __global__ void tf_exl3_grouped_2(tf_exl3::GroupedArgs a) {  // mul1,
+     tf_exl3::grouped_body<2, 8, 4, GROUPED_LOAD>(a, blockIdx.x, blockIdx.y, blockIdx.z);
+ }
+ 
++extern "C" __global__ void tf_exl3_grouped_1_k8(tf_exl3::GroupedArgs a) {  // mcg, uniform 4-bit (k2 = 8)
++    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 8, false>(a, blockIdx.x, blockIdx.y, blockIdx.z);
++}
++
++extern "C" __global__ void tf_exl3_grouped_1_shx(tf_exl3::GroupedArgs a) {  // mcg, any width, shared rotated x
++    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 0, true>(a, blockIdx.x, blockIdx.y, blockIdx.z);
++}
++
++extern "C" __global__ void tf_exl3_grouped_1_k8_shx(tf_exl3::GroupedArgs a) {  // mcg, uniform 4-bit, shared rotated x
++    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 8, true>(a, blockIdx.x, blockIdx.y, blockIdx.z);
++}
++
+ namespace tf_exl3 {
+ 
+ // Grouping in one block: distinct experts (< E) in id order, members row * 32 + slot in row order, -1 after the last.
+@@ -220,17 +232,24 @@ extern "C" __global__ void tf_exl3_down_combine(const DownArgs a) {
+             o[j] = v[j] * HAD_SCALE * __half2float(a.svh_d[(size_t)e * a.d + n + j]);
+             a.y[(size_t)p * a.d + n + j] = o[j];
+         }
++        if (!a.wts) return; // runSlots writes per-slot FP32 outputs directly without reducing them
+     } else {
++        if (!a.wts) return; // skip shared/pruned slots without reading or overwriting caller-owned y[p]
++        if (a.wts[r * a.slots + k] == 0.f) {
++#pragma unroll
++            for (int j = 0; j < 4; ++j) o[j] = 0.f;
++        } else {
+ #pragma unroll
+-        for (int j = 0; j < 4; ++j) o[j] = a.y[(size_t)p * a.d + n + j];
++            for (int j = 0; j < 4; ++j) o[j] = a.y[(size_t)p * a.d + n + j];
++        }
+     }
+-    if (!a.wts) return; // runSlots reads the same post-rotation per-slot FP32 outputs without reducing them.
+     part[k][lane] = make_float4(o[0], o[1], o[2], o[3]);
+     __syncthreads();
+     if (k != 0) return;
+     float acc[4] = {0.f, 0.f, 0.f, 0.f};
+     for (int q = 0; q < a.slots; ++q) {
+         const float w = a.wts[r * a.slots + q];
++        if (w == 0.f) continue;
+         const float4 u = part[q][lane];
+         acc[0] = fmaf(w, u.x, acc[0]);
+         acc[1] = fmaf(w, u.y, acc[1]);
+diff --git a/zig/kernels/cuda/exl3_grouped.cuh b/zig/kernels/cuda/exl3_grouped.cuh
+index 930700d..1f782ec 100644
+--- a/zig/kernels/cuda/exl3_grouped.cuh
++++ b/zig/kernels/cuda/exl3_grouped.cuh
+@@ -70,7 +70,7 @@ __device__ __forceinline__ void warp_tiles(const uint32_t* T, int ntiles, int kt
+ }
+ 
+ // Program (expert u, n block, split, member tile): 16 members times W_q over the split's K range, summed in warp order.
+-template <int CB, int NT, int W, int LOAD>
++template <int CB, int NT, int W, int LOAD, int FIXED_K2 = 0, bool SHX = false>
+ __device__ __forceinline__ void grouped_body(const GroupedArgs a, int u, int nblock, int zz) {
+     if (u >= a.ucount[0]) return;
+     const int MT = (a.maxm + 15) / 16;
+@@ -81,7 +81,7 @@ __device__ __forceinline__ void grouped_body(const GroupedArgs a, int u, int nbl
+     const int e = a.standard ? a.uids[3 * u] : a.uids[u];
+     if (a.standard && e == a.skip) return;
+     const uint32_t* T = reinterpret_cast<const uint32_t*>(mat ? a.tp1[e] : a.tp0[e]);
+-    const int k2 = mat ? a.k2_1[e] : a.k2_0[e];
++    const int k2 = FIXED_K2 > 0 ? FIXED_K2 : (mat ? a.k2_1[e] : a.k2_0[e]);
+     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+     const int g = lane >> 2, t = lane & 3;
+     const int NTILES = a.ns > 0 ? a.ns : (a.n >> 4); // row stride of the trellis, in tiles
+@@ -97,8 +97,10 @@ __device__ __forceinline__ void grouped_body(const GroupedArgs a, int u, int nbl
+     __syncthreads();
+     if (rows_sh[0] < 0) return; // members come first, so this tile is empty
+     const int r0 = rows_sh[g], r1 = rows_sh[g + 8];
+-    const half* x0 = X + (size_t)(r0 < 0 ? 0 : r0) * a.k + 2 * t;
+-    const half* x1 = X + (size_t)(r1 < 0 ? 0 : r1) * a.k + 2 * t;
++    const int xr0 = r0 < 0 ? 0 : (SHX ? r0 / a.slots : r0);
++    const int xr1 = r1 < 0 ? 0 : (SHX ? r1 / a.slots : r1);
++    const half* x0 = X + (size_t)xr0 * a.k + 2 * t;
++    const half* x1 = X + (size_t)xr1 * a.k + 2 * t;
+     const int per_warp = (a.k >> 4) / a.sk / W;
+     const int kt0 = split * (per_warp * W) + warp * per_warp;
+     const int nt0 = nblock * NT;
+@@ -112,29 +114,33 @@ __device__ __forceinline__ void grouped_body(const GroupedArgs a, int u, int nbl
+             for (int c = 0; c < 4; ++c) acc[i][h][c] = 0.f;
+ 
+     __shared__ __align__(16) float red[W][16][NT * 16];
+-    switch (k2) {
++    if constexpr (FIXED_K2 > 0) {
++        warp_tiles<CB, FIXED_K2, NT, LOAD>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0 >= 0, r1 >= 0, lane, acc);
++    } else {
++        switch (k2) {
+ #define TF_EXL3X_CASE(K2_)                                                                                   \
+     case K2_:                                                                                                \
+         warp_tiles<CB, K2_, NT, LOAD>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0 >= 0, r1 >= 0, lane, acc);          \
+         break;
+-        TF_EXL3X_CASE(2)
+-        TF_EXL3X_CASE(3)
+-        TF_EXL3X_CASE(4)
+-        TF_EXL3X_CASE(5)
+-        TF_EXL3X_CASE(6)
+-        TF_EXL3X_CASE(7)
+-        TF_EXL3X_CASE(8)
+-        TF_EXL3X_CASE(9)
+-        TF_EXL3X_CASE(10)
+-        TF_EXL3X_CASE(11)
+-        TF_EXL3X_CASE(12)
+-        TF_EXL3X_CASE(13)
+-        TF_EXL3X_CASE(14)
+-        TF_EXL3X_CASE(15)
+-        TF_EXL3X_CASE(16)
++            TF_EXL3X_CASE(2)
++            TF_EXL3X_CASE(3)
++            TF_EXL3X_CASE(4)
++            TF_EXL3X_CASE(5)
++            TF_EXL3X_CASE(6)
++            TF_EXL3X_CASE(7)
++            TF_EXL3X_CASE(8)
++            TF_EXL3X_CASE(9)
++            TF_EXL3X_CASE(10)
++            TF_EXL3X_CASE(11)
++            TF_EXL3X_CASE(12)
++            TF_EXL3X_CASE(13)
++            TF_EXL3X_CASE(14)
++            TF_EXL3X_CASE(15)
++            TF_EXL3X_CASE(16)
+ #undef TF_EXL3X_CASE
+-        default:
+-            __trap();
++            default:
++                __trap();
++        }
+     }
+ 
+ #pragma unroll
+diff --git a/zig/kernels/cuda/qmm_group.cu b/zig/kernels/cuda/qmm_group.cu
+index df1d1ff..567f81e 100644
+--- a/zig/kernels/cuda/qmm_group.cu
++++ b/zig/kernels/cuda/qmm_group.cu
+@@ -343,3 +343,13 @@ template __global__ void tf_qmm_group::group_kernel<64, 64, 64, 1, 4, 4, false,
+     const __nv_bfloat16* __restrict__, const float* __restrict__, const __grid_constant__ tf_qmm_group::Parts, int, int, int, int, int);
+ template __global__ void tf_qmm_group::group_kernel<64, 128, 64, 1, 4, 3, false, false, false, false>(
+     const __nv_bfloat16* __restrict__, const float* __restrict__, const __grid_constant__ tf_qmm_group::Parts, int, int, int, int, int);
++
++// FP32 outputs for DFlash2's split down projection (true FP32 partials before rank-order gather + df_sumn).
++template __global__ void tf_qmm_group::group_kernel<64, 16, 64, 1, 4, 8, true, false, false, false>(
++    const __nv_bfloat16* __restrict__, const float* __restrict__, const __grid_constant__ tf_qmm_group::Parts, int, int, int, int, int);
++template __global__ void tf_qmm_group::group_kernel<64, 32, 64, 1, 4, 5, true, false, false, false>(
++    const __nv_bfloat16* __restrict__, const float* __restrict__, const __grid_constant__ tf_qmm_group::Parts, int, int, int, int, int);
++template __global__ void tf_qmm_group::group_kernel<64, 64, 64, 1, 4, 4, true, false, false, false>(
++    const __nv_bfloat16* __restrict__, const float* __restrict__, const __grid_constant__ tf_qmm_group::Parts, int, int, int, int, int);
++template __global__ void tf_qmm_group::group_kernel<64, 128, 64, 1, 4, 3, true, false, false, false>(
++    const __nv_bfloat16* __restrict__, const float* __restrict__, const __grid_constant__ tf_qmm_group::Parts, int, int, int, int, int);
+diff --git a/zig/src/cuda/exl3_experts.zig b/zig/src/cuda/exl3_experts.zig
+index 76a2334..6ea8e3a 100644
+--- a/zig/src/cuda/exl3_experts.zig
++++ b/zig/src/cuda/exl3_experts.zig
+@@ -106,12 +106,59 @@ pub fn scratch(base: u64, l: Layer, rows: usize, slots: usize) !Scratch {
+     return .{ .xg = xg, .xu = xu, .xd = xd, .z = z, .y = y, .ids = ids, .count = count, .members = members, .rows = rows, .slots = slots };
+ }
+ 
++/// Whether the grouped decode path rotates each BF16 token row once into `xg` and indexes `r / slots` in gate/up.
++pub fn sharedRotate(l: Layer, x_dtype: DType) bool {
++    return l.shared_input and x_dtype == .bf16 and l.codebook == .mcg;
++}
++
++/// The byte size of scratch buffers for `runSlotsInto` (BF16 input, caller owns `out_y`, `shx` rotates once a row).
++pub fn scratchSlotsBytes(l: Layer, rows: usize, slots: usize) !usize {
++    const g_sk = try plan(l.dims, l.width, true);
++    const d_sk = try plan(l.width, l.dims, false);
++    const p = rows * slots;
++    const maxu = @min(p, l.experts);
++    const shx = sharedRotate(l, .bf16);
++    const rot = align256((if (shx) rows else p) * l.dims * 2);
++    return rot + (if (shx) 0 else rot) + align256(p * l.width * 2) +
++        align256(@max(2 * g_sk * l.width, d_sk * l.dims) * p * 4) +
++        align256(maxu * 4) + 256 + align256(maxu * rows * 4);
++}
++
++/// The pointers into one allocation of `scratchSlotsBytes()` for `runSlotsInto` (`y` is caller-owned).
++pub fn scratchSlots(base: u64, l: Layer, rows: usize, slots: usize) !Scratch {
++    const p = rows * slots;
++    const g_sk = try plan(l.dims, l.width, true);
++    const d_sk = try plan(l.width, l.dims, false);
++    const maxu = @min(p, l.experts);
++    const shx = sharedRotate(l, .bf16);
++    const rot = (if (shx) rows else p) * l.dims * 2;
++    var at = base;
++    const take = struct {
++        fn f(a: *u64, bytes: usize) u64 {
++            const r = a.*;
++            a.* = r + align256(bytes);
++            return r;
++        }
++    }.f;
++    const xg = take(&at, rot);
++    const xu = if (shx) xg else take(&at, rot);
++    const xd = take(&at, p * l.width * 2);
++    const z = take(&at, @max(2 * g_sk * l.width, d_sk * l.dims) * p * 4);
++    const ids = take(&at, maxu * 4);
++    const count = take(&at, 4);
++    const members = take(&at, maxu * rows * 4);
++    return .{ .xg = xg, .xu = xu, .xd = xd, .z = z, .y = 0, .ids = ids, .count = count, .members = members, .rows = rows, .slots = slots };
++}
++
+ /// The loaded kernels.
+ pub const Experts = struct {
+     mod: Module,
+     group: Function,
+     rot_in: Function,
+     grouped: [3]Function, // one per codebook
++    grouped_mcg_k8: Function = undefined, // mcg, uniform 4-bit (k2 = 8)
++    grouped_mcg_shx: Function = undefined, // mcg, any width, shared rotated x
++    grouped_mcg_k8_shx: Function = undefined, // mcg, uniform 4-bit, shared rotated x
+     gateup: Function,
+     down_combine: Function,
+     prompt: prompt.Kernels = undefined,
+@@ -142,6 +189,9 @@ pub const Experts = struct {
+             try e.mod.function("tf_exl3_grouped_1"),
+             try e.mod.function("tf_exl3_grouped_2"),
+         };
++        e.grouped_mcg_k8 = try e.mod.function("tf_exl3_grouped_1_k8");
++        e.grouped_mcg_shx = try e.mod.function("tf_exl3_grouped_1_shx");
++        e.grouped_mcg_k8_shx = try e.mod.function("tf_exl3_grouped_1_k8_shx");
+         e.gateup = try e.mod.function("tf_exl3_gateup_epilogue");
+         e.down_combine = try e.mod.function("tf_exl3_down_combine");
+         return e;
+@@ -151,13 +201,22 @@ pub const Experts = struct {
+         e.mod.unload();
+     }
+ 
+-    /// Per-slot FP32 outputs after the same BF16-up contract; the caller owns its routing-weight reduction.
++    /// Per-slot FP32 outputs into `sc.y` after the same BF16-up contract; the caller owns its routing-weight reduction.
+     pub fn runSlots(e: *const Experts, s: Stream, l: Layer, x: u64, stride: usize, dtype: DType, pick: u64, rows: usize, sc: Scratch) !void {
+-        try e.run(s, l, x, stride, dtype, pick, 0, rows, 0, sc);
++        try e.runImpl(s, l, x, stride, dtype, pick, 0, rows, 0, sc, sc.y);
++    }
++
++    /// Zero-copy per-slot FP32 outputs directly into caller-owned `out_y` (`[rows, slots, dims]`), skipping slots >= experts.
++    pub fn runSlotsInto(e: *const Experts, s: Stream, l: Layer, x: u64, stride: usize, dtype: DType, pick: u64, rows: usize, sc: Scratch, out_y: u64) !void {
++        try e.runImpl(s, l, x, stride, dtype, pick, 0, rows, 0, sc, out_y);
+     }
+ 
+     /// The routed experts of `rows` rows: group, rotate in, grouped gate/up, SwiGLU, grouped down, wts-weighted sum.
+     pub fn run(e: *const Experts, s: Stream, l: Layer, x: u64, x_stride: usize, x_dtype: DType, pick: u64, wts: u64, rows: usize, out: u64, sc: Scratch) !void {
++        try e.runImpl(s, l, x, x_stride, x_dtype, pick, wts, rows, out, sc, sc.y);
++    }
++
++    fn runImpl(e: *const Experts, s: Stream, l: Layer, x: u64, x_stride: usize, x_dtype: DType, pick: u64, wts: u64, rows: usize, out: u64, sc: Scratch, out_y: u64) !void {
+         const d = l.dims;
+         const w = l.width;
+         const slots = sc.slots;
+@@ -170,6 +229,8 @@ pub const Experts = struct {
+         const p = rows * slots;
+         const maxu = @min(p, l.experts);
+         const mt = (rows + 15) / 16;
++        const use_shx = sharedRotate(l, x_dtype);
++        const wk = prompt.widths(l);
+         const i32d = struct {
+             fn f(v: usize) i32 {
+                 return @intCast(v);
+@@ -187,23 +248,40 @@ pub const Experts = struct {
+         a.add(i32d(rows));
+         try launch_.launch(e.group, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 1024, .y = 1, .z = 1 }, .shared = @intCast(rows * slots * 4) }, s, &a);
+ 
+-        var r: launch_.Args = .{};
+-        r.add(x);
+-        r.add(i32d(x_stride));
+-        r.add(@as(i32, @backingInt(x_dtype)));
+-        r.add(pick);
+-        r.add(l.suh_g);
+-        r.add(l.suh_u);
+-        r.add(sc.xg);
+-        r.add(sc.xu);
+-        r.add(i32d(d));
+-        r.add(i32d(slots));
+-        r.add(i32d(l.experts));
+-        try launch_.launch(e.rot_in, .{ .grid = .{ .x = @intCast(p), .y = @intCast(d / 128), .z = 2 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &r);
++        if (use_shx) {
++            var r: launch_.Args = .{};
++            r.add(x);
++            r.add(i32d(x_stride));
++            r.add(l.suh_g);
++            r.add(sc.xg);
++            r.add(i32d(d));
++            try launch_.launch(e.prompt.rotate, .{ .grid = .{ .x = @intCast(rows), .y = @intCast(d / 128), .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &r);
++        } else {
++            var r: launch_.Args = .{};
++            r.add(x);
++            r.add(i32d(x_stride));
++            r.add(@as(i32, @backingInt(x_dtype)));
++            r.add(pick);
++            r.add(l.suh_g);
++            r.add(l.suh_u);
++            r.add(sc.xg);
++            r.add(sc.xu);
++            r.add(i32d(d));
++            r.add(i32d(slots));
++            r.add(i32d(l.experts));
++            try launch_.launch(e.rot_in, .{ .grid = .{ .x = @intCast(p), .y = @intCast(d / 128), .z = 2 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &r);
++        }
++
++        const gu_fn = if (use_shx)
++            (if (wk.gu == 8) e.grouped_mcg_k8_shx else e.grouped_mcg_shx)
++        else if (l.codebook == .mcg and wk.gu == 8)
++            e.grouped_mcg_k8
++        else
++            e.grouped[@backingInt(l.codebook)];
+ 
+         var g: launch_.Args = .{};
+         g.add(sc.xg);
+-        g.add(sc.xu);
++        g.add(if (use_shx) sc.xg else sc.xu);
+         g.add(l.gate);
+         g.add(l.up);
+         g.add(l.gate_k2);
+@@ -223,7 +301,7 @@ pub const Experts = struct {
+         g.add(i32d(l.gu_stride));
+         g.add(@as(i32, 0));
+         g.add(@as(i32, -1));
+-        try launch_.launch(e.grouped[@backingInt(l.codebook)], .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(w / 128), .z = @intCast(2 * g_sk * mt) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &g);
++        try launch_.launch(gu_fn, .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(w / 128), .z = @intCast(2 * g_sk * mt) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &g);
+ 
+         var ep: launch_.Args = .{};
+         ep.add(sc.z);
+@@ -240,6 +318,7 @@ pub const Experts = struct {
+         ep.add(l.act_mode);
+         try launch_.launch(e.gateup, .{ .grid = .{ .x = @intCast(p), .y = @intCast(w / 128), .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &ep);
+ 
++        const dn_fn = if (l.codebook == .mcg and wk.d == 8) e.grouped_mcg_k8 else e.grouped[@backingInt(l.codebook)];
+         var dn: launch_.Args = .{};
+         dn.add(sc.xd);
+         dn.add(sc.xd);
+@@ -262,13 +341,13 @@ pub const Experts = struct {
+         dn.add(@as(i32, 0));
+         dn.add(@as(i32, 0));
+         dn.add(@as(i32, -1));
+-        try launch_.launch(e.grouped[@backingInt(l.codebook)], .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(d / 128), .z = @intCast(d_sk * mt) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &dn);
++        try launch_.launch(dn_fn, .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(d / 128), .z = @intCast(d_sk * mt) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &dn);
+ 
+         var cb: launch_.Args = .{};
+         cb.add(sc.z);
+         cb.add(pick);
+         cb.add(l.svh_d);
+-        cb.add(sc.y);
++        cb.add(out_y);
+         cb.add(wts);
+         cb.add(out);
+         cb.add(i32d(p));
+@@ -320,4 +399,12 @@ test "the scratch layout is 256-aligned and covered by scratchBytes" {
+     try std.testing.expectEqual(@as(u64, 0), sc.count % 256);
+     try std.testing.expectEqual(@as(u64, 0), sc.members % 256);
+     try std.testing.expectEqual(@as(usize, @intFromPtr(&buf) + bytes), sc.members + @as(usize, 9) * 64 * 4);
++    var shx_l = l;
++    shx_l.codebook = .mcg;
++    shx_l.shared_input = true;
++    const sb = try scratchSlotsBytes(shx_l, 32, 9);
++    const scs = try scratchSlots(@intFromPtr(&buf), shx_l, 32, 9);
++    try std.testing.expectEqual(scs.xg, scs.xu);
++    try std.testing.expectEqual(@as(u64, 0), scs.y);
++    try std.testing.expectEqual(@as(usize, @intFromPtr(&buf) + sb), scs.members + align256(@as(usize, 9) * 32 * 4));
+ }
+diff --git a/zig/src/families/glm/cuda_exl3.zig b/zig/src/families/glm/cuda_exl3.zig
+index 1f1bf07..965869d 100644
+--- a/zig/src/families/glm/cuda_exl3.zig
++++ b/zig/src/families/glm/cuda_exl3.zig
+@@ -257,12 +257,12 @@ pub fn picksBytes(rows: usize) usize {
+     return std.mem.alignForward(usize, cap * top_k * 4, 256);
+ }
+ /// The scratch `run` takes on `w`'s experts: the prompt kernels' when `prefill` and they take this layer, else the
+-/// grouped path's (a layer the prompt kernels refuse runs its prompt chunks there, in the same arena).
++/// zero-copy `slots = top_k + 1` grouped path's (caller owns `ey`, `shx` rotates each row once).
+ pub fn scratchFor(rows: usize, dims: usize, width: usize, prefill: bool, w: Experts) [4]usize {
+     const l = layer(w, cuda.grouped.max_experts, dims, width, 0);
+     if (prefill and common.prompt.eligible(l)) return .{ common.prompt.bytes(l, @min(rows, prompt_rows), top_k + 1) catch unreachable, 4, 4, 4 };
+     const n: usize = @min(rows, chunk_rows);
+-    return .{ picksBytes(rows) + (common.scratchBytes(l, n, top_k) catch unreachable), 4, 4, 4 };
++    return .{ common.scratchSlotsBytes(l, n, top_k + 1) catch unreachable, 4, 4, 4 };
+ }
+ /// `scratchFor` a 4-bit layer (every projection 8 half-bits), `shx` its shared rotation.
+ pub fn scratchBytes(rows: usize, dims: usize, width: usize, prefill: bool, shx: bool) [4]usize {
+@@ -272,11 +272,6 @@ pub fn scratchBytes(rows: usize, dims: usize, width: usize, prefill: bool, shx:
+ pub fn mostScratch(most: *[4]usize, rows: usize, dims: usize, width: usize, prefill: bool, w: Experts) void {
+     for (most, scratchFor(rows, dims, width, prefill, w)) |*m, v| m.* = @max(m.*, v);
+ }
+-/// `height` rows of `width` bytes, `spitch` apart at `src`, to `dpitch` apart at `dst`, in one call.
+-fn copyRows(stream: cuda.Stream, dst: u64, dpitch: usize, src: u64, spitch: usize, width: usize, height: usize, what: []const u8) !void {
+-    const m: cuda.abi.Memcpy2D = .{ .src = src, .src_pitch = spitch, .dst = dst, .dst_pitch = dpitch, .width = width, .height = height };
+-    try stream.d.check(stream.d.api.cuMemcpy2DAsync_v2(&m, stream.handle), what);
+-}
+ pub fn run(k: *const Kernels, ek: *const experts.Kernels, stream: cuda.Stream, w: Experts, sc: Scratch, plan_buf: cuda.grouped.Plan, x: u64, x_stride: usize, picks: u64, slots: usize, rows: usize, count: usize, dims: usize, width: usize, limit: f32, prompt: bool, ey: u64, xd: u64) !void {
+     _ = xd;
+     if (slots != top_k + 1) return error.UnsupportedTopK;
+@@ -291,22 +286,17 @@ pub fn run(k: *const Kernels, ek: *const experts.Kernels, stream: cuda.Stream, w
+         }
+         return;
+     }
+-    return compact(k, stream, w, sc, x, x_stride, picks, slots, rows, count, dims, width, limit, ey);
++    return groupedDirect(k, stream, l, sc, x, x_stride, picks, slots, rows, dims, ey);
+ }
+ 
+-/// Compact routed picks and output for decode or prompt layers without the whole-pass kernel.
+-fn compact(k: *const Kernels, stream: cuda.Stream, w: Experts, sc: Scratch, x: u64, x_stride: usize, picks: u64, slots: usize, rows: usize, count: usize, dims: usize, width: usize, limit: f32, ey: u64) !void {
+-    const l = layer(w, count, dims, width, limit);
++/// Zero-copy grouped decode (or non-prompt fallback): runs directly on `slots = top_k + 1` picks and writes straight to `ey`.
++fn groupedDirect(k: *const Kernels, stream: cuda.Stream, l: common.Layer, sc: Scratch, x: u64, x_stride: usize, picks: u64, slots: usize, rows: usize, dims: usize, ey: u64) !void {
+     const cap: usize = @min(rows, chunk_rows);
+-    const arena = sc.picks + picksBytes(rows);
++    const scratch = try common.scratchSlots(sc.picks, l, cap, slots);
+     var at: usize = 0;
+     while (at < rows) : (at += chunk_rows) {
+         const n: usize = @min(chunk_rows, rows - at);
+-        try copyRows(stream, sc.picks, top_k * 4, picks + at * slots * 4, slots * 4, top_k * 4, n, "EXL3 compact route rows");
+-        const scratch = try common.scratch(arena, l, cap, top_k);
+-        try k.runSlots(stream, l, x + at * x_stride * 2, x_stride, .bf16, sc.picks, n, scratch);
+-        const output = scratch.y;
+-        try copyRows(stream, ey + at * slots * dims * 4, slots * dims * 4, output, top_k * dims * 4, top_k * dims * 4, n, "EXL3 routed output slots");
++        try k.runSlotsInto(stream, l, x + at * x_stride * 2, x_stride, .bf16, picks + at * slots * 4, n, scratch, ey + at * slots * dims * 4);
+     }
+ }
+ 
+diff --git a/zig/src/families/glm/cuda_exl3_test.zig b/zig/src/families/glm/cuda_exl3_test.zig
+index a64bd2f..f9ba65e 100644
+--- a/zig/src/families/glm/cuda_exl3_test.zig
++++ b/zig/src/families/glm/cuda_exl3_test.zig
+@@ -343,13 +343,13 @@ test "GLM EXL3: scratch covers the path each layer takes: the prompt kernels' wh
+         for ([_]x3.Experts{ four, mixed, any }) |w| for ([_]bool{ false, true }) |prefill| {
+             const l = x3.layer(w, cuda.grouped.max_experts, dims, width, 0);
+             const prompt = prefill and common.prompt.eligible(l);
+-            const need = if (prompt) try common.prompt.bytes(l, @min(rows, x3.prompt_rows), x3.top_k + 1) else x3.picksBytes(rows) + try common.scratchBytes(l, n, x3.top_k);
++            const need = if (prompt) try common.prompt.bytes(l, @min(rows, x3.prompt_rows), x3.top_k + 1) else try common.scratchSlotsBytes(l, n, x3.top_k + 1);
+             try testing.expectEqual(need, x3.scratchFor(rows, dims, width, prefill, w)[0]);
+         };
+-        // a 4-bit layer's scratch is upstream's: the prompt kernels' (one rotation a row), or picks + the grouped path's
++        // a 4-bit layer's scratch covers prompt (one rotation a row) or zero-copy slots=9 grouped decode
+         const upstream: common.Layer = .{ .gate = 0, .up = 0, .down = 0, .gate_k2 = 0, .up_k2 = 0, .down_k2 = 0, .suh_g = 0, .suh_u = 0, .svh_g = 0, .svh_u = 0, .suh_d = 0, .svh_d = 0, .experts = cuda.grouped.max_experts, .dims = dims, .width = width, .codebook = .mcg, .act_mode = 0, .uniform_k2 = 8, .shared_input = true };
+         try testing.expectEqual(try common.prompt.bytes(upstream, @min(rows, x3.prompt_rows), x3.top_k + 1), x3.scratchFor(rows, dims, width, true, four)[0]);
+-        try testing.expectEqual(x3.picksBytes(rows) + try common.scratchBytes(upstream, n, x3.top_k), x3.scratchFor(rows, dims, width, false, four)[0]);
++        try testing.expectEqual(try common.scratchSlotsBytes(upstream, n, x3.top_k + 1), x3.scratchFor(rows, dims, width, false, four)[0]);
+         for ([_]bool{ false, true }) |prefill| try testing.expectEqual(x3.scratchFor(rows, dims, width, prefill, four), x3.scratchBytes(rows, dims, width, prefill, true));
+         // buffers for every layer take the largest: a 4-bit layer's prompt arena grows to the mixed layer's grouped one
+         var most: [4]usize = @splat(4);
+diff --git a/zig/src/families/glm/cuda_l2pf.zig b/zig/src/families/glm/cuda_l2pf.zig
+index 9cdfda0..99a3e58 100644
+--- a/zig/src/families/glm/cuda_l2pf.zig
++++ b/zig/src/families/glm/cuda_l2pf.zig
+@@ -100,10 +100,7 @@ fn sources(l: weights.Layer, site: Site) Sources {
+             },
+         },
+         .f => switch (l.ffn) {
+-            .moe => |m| {
+-                s.add(m.router);
+-                s.proj(m.shared_gu); // read after the routed experts, which no table holds (the router picks them)
+-            },
++            .moe => |m| s.add(m.router),
+             .dense => |m| switch (m.w) {
+                 .nvfp4 => |x| {
+                     s.lane(x.gate);
+@@ -339,9 +336,7 @@ test "the table: each site's sources in its matmuls' order, site n from the next
+         .{ 0x1000_0000, 1 * MiB }, // layer 0's n: layer 1's qkv scales whole, then its codes' head
+         .{ 0x2000_0000, 11 * MiB },
+         .{ 0x9000_0000, 12 * MiB }, // layer 0's f: its gate and up's head
+-        .{ 0x5000_0000, 2 * MiB }, // layer 1's f: its router, then its shared gate-up's scales and its codes' head
+-        .{ 0x8000_0000, 1 * MiB },
+-        .{ 0xb000_0000, 9 * MiB },
++        .{ 0x5000_0000, 2 * MiB }, // layer 1's f: its router only (routed experts evict shared_gu before it runs)
+         .{ 0x4000_0000, 12 * MiB }, // layer 1's o, KDA's o; its n would be the head's
+     };
+     try t.expectEqualSlices([2]i64, &want, rows.items);
+@@ -350,8 +345,8 @@ test "the table: each site's sources in its matmuls' order, site n from the next
+         .{ .at = 2, .rows = 1, .bytes = 12 * MiB },
+         .{ .at = 3 }, // DSA: no site o
+         .{ .at = 3 },
+-        .{ .at = 3, .rows = 3, .bytes = 12 * MiB },
+-        .{ .at = 6, .rows = 1, .bytes = 12 * MiB },
++        .{ .at = 3, .rows = 1, .bytes = 2 * MiB },
++        .{ .at = 4, .rows = 1, .bytes = 12 * MiB },
+     }, &spans);
+     rows.clearRetainingCapacity();
+     try t.expect(!try table(t.allocator, bufs[1..], &.{ d, e }, 12 * MiB, &rows, &spans));
+diff --git a/zig/src/families/glm/cuda_mtp_load_test.zig b/zig/src/families/glm/cuda_mtp_load_test.zig
+index 5e70715..531ce72 100644
+--- a/zig/src/families/glm/cuda_mtp_load_test.zig
++++ b/zig/src/families/glm/cuda_mtp_load_test.zig
+@@ -95,7 +95,7 @@ test "MTP widened head and quantizer scratch drain before free on launch, wait,
+         var d = Fake.driver();
+         const f: cuda.Function = .{ .d = &d, .handle = null };
+         const qk: quant.Kernels = .{ .amax = f, .nvfp4 = f, .q4 = f };
+-        const tk: q4.Kernels = .{ .group = f, .pack_dense = f, .transpose = f, .gb10 = false };
++        const tk: q4.Kernels = .{ .group = @splat(f), .group_f32 = @splat(f), .pack_dense = f, .transpose = f, .gb10 = false };
+         var fail = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 1 });
+         const allocator = if (phase == 3) fail.allocator() else gpa;
+         var share: @import("cuda_shard.zig").Share = undefined;
+diff --git a/zig/src/families/glm/cuda_q4.zig b/zig/src/families/glm/cuda_q4.zig
+index 382ca29..114a4ec 100644
+--- a/zig/src/families/glm/cuda_q4.zig
++++ b/zig/src/families/glm/cuda_q4.zig
+@@ -3,9 +3,21 @@
+ const std = @import("std");
+ const cuda = @import("cuda");
+ 
+-/// qmm_group.cu's tile-2 instantiation (LaneTile<64, 16, 64, 1, 4, 8>, bf16 out), as zig/kernels/cuda exports it.
+-const group_symbol = "_ZN12tf_qmm_group12group_kernelILi64ELi16ELi64ELi1ELi4ELi8ELb0ELb0ELb0ELb0EEEvPK13__nv_bfloat16PKfNS_5PartsEiiiii";
+-const group_smem: u32 = 35328; // LaneTile<64, 16, 64, 1, 4, 8>::SMEM
++/// qmm_group.cu's affine 4-bit instantiations (LaneTile<64, BM, 64, 1, 4, STAGES>, bf16 / fp32 out).
++const group_symbols = [4][:0]const u8{
++    "_ZN12tf_qmm_group12group_kernelILi64ELi16ELi64ELi1ELi4ELi8ELb0ELb0ELb0ELb0EEEvPK13__nv_bfloat16PKfNS_5PartsEiiiii",
++    "_ZN12tf_qmm_group12group_kernelILi64ELi32ELi64ELi1ELi4ELi5ELb0ELb0ELb0ELb0EEEvPK13__nv_bfloat16PKfNS_5PartsEiiiii",
++    "_ZN12tf_qmm_group12group_kernelILi64ELi64ELi64ELi1ELi4ELi4ELb0ELb0ELb0ELb0EEEvPK13__nv_bfloat16PKfNS_5PartsEiiiii",
++    "_ZN12tf_qmm_group12group_kernelILi64ELi128ELi64ELi1ELi4ELi3ELb0ELb0ELb0ELb0EEEvPK13__nv_bfloat16PKfNS_5PartsEiiiii",
++};
++const group_f32_symbols = [4][:0]const u8{
++    "_ZN12tf_qmm_group12group_kernelILi64ELi16ELi64ELi1ELi4ELi8ELb1ELb0ELb0ELb0EEEvPK13__nv_bfloat16PKfNS_5PartsEiiiii",
++    "_ZN12tf_qmm_group12group_kernelILi64ELi32ELi64ELi1ELi4ELi5ELb1ELb0ELb0ELb0EEEvPK13__nv_bfloat16PKfNS_5PartsEiiiii",
++    "_ZN12tf_qmm_group12group_kernelILi64ELi64ELi64ELi1ELi4ELi4ELb1ELb0ELb0ELb0EEEvPK13__nv_bfloat16PKfNS_5PartsEiiiii",
++    "_ZN12tf_qmm_group12group_kernelILi64ELi128ELi64ELi1ELi4ELi3ELb1ELb0ELb0ELb0EEEvPK13__nv_bfloat16PKfNS_5PartsEiiiii",
++};
++pub const row_tiles = [4]usize{ 16, 32, 64, 128 };
++pub const group_smems = [4]u32{ 35328, 32640, 43008, 57600 }; // LaneTile<64, BM, 64, 1, 4, STAGES>::SMEM
+ 
+ /// qmm_group.cu's Part and Parts, passed by value: four projections at most, one used here.
+ const Part = extern struct { w: u64, scales: u64, biases: u64, out: u64, n: c_int, npad: c_int, sk: c_int, tiles: c_int, first: c_int };
+@@ -19,24 +31,39 @@ comptime {
+ pub const Q4 = struct { w: u64, s: u64, b: u64, n: usize, k: usize, npad: usize };
+ 
+ pub const Kernels = struct {
+-    group: cuda.Function,
++    group: [4]cuda.Function,
++    group_f32: [4]cuda.Function,
+     pack_dense: cuda.Function,
+     transpose: cuda.Function,
+     gb10: bool, // qmm_group_cuda's programmatic dependent launch: on for GB10 (sm_121)
+ 
+     /// From the qmm_group and affine4_pack modules.
+     pub fn load(group: cuda.Module, ops: cuda.Module, ctx: *const cuda.Context) !Kernels {
+-        const k: Kernels = .{
+-            .group = try group.function(group_symbol),
++        var k: Kernels = .{
++            .group = undefined,
++            .group_f32 = undefined,
+             .pack_dense = try ops.function("tf_pack_dense"),
+             .transpose = try ops.function("tf_transpose_pad16"),
+             .gb10 = try ctx.attribute(.compute_capability_major) == 12 and try ctx.attribute(.compute_capability_minor) == 1,
+         };
+-        try k.group.allowDynamicShared(group_smem);
++        for (group_symbols, group_f32_symbols, group_smems, 0..) |sym, f32_sym, smem, i| {
++            k.group[i] = try group.function(sym);
++            try k.group[i].allowDynamicShared(smem);
++            k.group_f32[i] = try group.function(f32_sym);
++            try k.group_f32[i].allowDynamicShared(smem);
++        }
+         return k;
+     }
+ };
+ 
++/// Row-tile index in `row_tiles` (`16, 32, 64, 128`) for `rows`: single pass up to 128, 128-row tiles above.
++pub fn rowBucket(rows: usize) usize {
++    if (rows <= 16) return 0;
++    if (rows <= 32) return 1;
++    if (rows <= 64) return 2;
++    return 3;
++}
++
+ pub fn npadOf(n: usize) usize {
+     return (n + 127) / 128 * 128;
+ }
+@@ -76,15 +103,22 @@ pub fn pack(ks: *const Kernels, stream: cuda.Stream, words: u64, scales: u64, bi
+     }
+ }
+ 
+-/// qmm.matmul of a Q4 (tile 2, up to 16 rows): x bf16 (`ldx` apart), group sums xs fp32 [rows][k/64] -> out bf16.
++/// qmm.matmul of a Q4 (bf16 out): x bf16 (`ldx` apart), group sums xs fp32 [rows][k/64] -> out bf16.
+ pub fn matmul(ks: *const Kernels, stream: cuda.Stream, x: u64, ldx: usize, xs: u64, q: Q4, out: u64, rows: usize) !void {
+-    if (rows == 0 or rows > 16) return error.WindowTooWide;
++    return matmulWide(ks, stream, x, ldx, xs, q, out, rows, false);
++}
++
++/// Multi-row single-pass affine 4-bit matmul (`BM` 16/32/64/128, `wide`: fp32 out else bf16) in the same K/slice order.
++pub fn matmulWide(ks: *const Kernels, stream: cuda.Stream, x: u64, ldx: usize, xs: u64, q: Q4, out: u64, rows: usize, wide: bool) !void {
++    if (rows == 0) return error.WindowTooWide;
+     const sk = splitK(q.n, q.k);
+     const tiles = (q.n + 63) / 64;
++    const b = rowBucket(rows);
++    const bm = row_tiles[b];
+     var parts: Parts = std.mem.zeroes(Parts);
+     parts.count = 1;
+     parts.p[0] = .{ .w = q.w, .scales = q.s, .biases = q.b, .out = out, .n = @intCast(q.n), .npad = @intCast(q.npad), .sk = @intCast(sk), .tiles = @intCast(tiles), .first = 0 };
+-    const rows_t = (rows + 15) / 16;
++    const rows_t = (rows + bm - 1) / bm;
+     const clusters = rows_t * tiles; // one part: a cluster is the sk K slices of one column tile
+     var a: cuda.Args = .{};
+     a.add(x);
+@@ -94,15 +128,25 @@ pub fn matmul(ks: *const Kernels, stream: cuda.Stream, x: u64, ldx: usize, xs: u
+     const cfg: cuda.Config = .{
+         .grid = .{ .x = @intCast(clusters * sk) },
+         .block = .{ .x = 128 },
+-        .shared = group_smem,
++        .shared = group_smems[b],
+         .cluster = if (sk > 1) .{ .x = @intCast(sk) } else null,
+         .pdl = ks.gb10,
+     };
+-    try cuda.launch.launch(ks.group, cfg, stream, &a);
++    try cuda.launch.launch(if (wide) ks.group_f32[b] else ks.group[b], cfg, stream, &a);
+ }
+ 
+-test "the draft head's shape takes one K slice; npad rounds to 128s" {
++test "the draft head's shape takes one K slice; npad rounds to 128s; row buckets pick BM 16..128" {
+     try std.testing.expectEqual(@as(usize, 1), splitK(77440, 4096));
+     try std.testing.expectEqual(@as(usize, 77440), npadOf(77440));
+     try std.testing.expectEqual(@as(usize, 51712), npadOf(51627));
++    try std.testing.expectEqual(@as(usize, 0), rowBucket(1));
++    try std.testing.expectEqual(@as(usize, 0), rowBucket(8));
++    try std.testing.expectEqual(@as(usize, 0), rowBucket(16));
++    try std.testing.expectEqual(@as(usize, 1), rowBucket(17));
++    try std.testing.expectEqual(@as(usize, 1), rowBucket(32));
++    try std.testing.expectEqual(@as(usize, 2), rowBucket(33));
++    try std.testing.expectEqual(@as(usize, 2), rowBucket(64));
++    try std.testing.expectEqual(@as(usize, 3), rowBucket(65));
++    try std.testing.expectEqual(@as(usize, 3), rowBucket(128));
++    try std.testing.expectEqual(@as(usize, 3), rowBucket(2048));
+ }
+diff --git a/zig/src/families/glm/dflash.zig b/zig/src/families/glm/dflash.zig
+index aa039ff..ceb3f3a 100644
+--- a/zig/src/families/glm/dflash.zig
++++ b/zig/src/families/glm/dflash.zig
+@@ -82,8 +82,8 @@ pub const Kernels = struct {
+ /// A drafter linear: 4 bits (--drafter-bits 4, the default; they only propose) or bf16 tiled for glm_mm.
+ pub const Lin = union(enum) { q4: q4.Q4, bf16: mm.Tiled };
+ 
+-/// down and the selector's projection stay bf16 (their fp32 outputs are gathered or read on the host).
+-pub const LayerW = struct { in_norm: u64, post_norm: u64, qn: u64, kn: u64, a_base: u64, m_base: u64, qkv: Lin, kv: Lin, o: Lin, gu: Lin, down: mm.Tiled, a_proj: Lin, m_proj: Lin };
++/// Every layer linear follows `--drafter-bits` (q4 with true FP32 partials for split down, or bf16); hproj stays bf16.
++pub const LayerW = struct { in_norm: u64, post_norm: u64, qn: u64, kn: u64, a_base: u64, m_base: u64, qkv: Lin, kv: Lin, o: Lin, gu: Lin, down: Lin, a_proj: Lin, m_proj: Lin };
+ 
+ /// A stream's drafter state by slot: its ring, where its context starts, and its last verify's tap rows.
+ pub const Slot = struct {
+diff --git a/zig/src/families/glm/dflash_block.zig b/zig/src/families/glm/dflash_block.zig
+index 34fe235..f4d095a 100644
+--- a/zig/src/families/glm/dflash_block.zig
++++ b/zig/src/families/glm/dflash_block.zig
+@@ -18,23 +18,18 @@ fn set(e: anytype) glue.Set {
+     return .{ .glue = &e.m.glue, .mm = &e.m.mm };
+ }
+ 
+-/// out[m, n] = x[m, k] . w^T, bf16 out (`wide`: fp32, glm_mm only): 4 bits 16 rows a launch, or glm_mm.
++/// out[m, n] = x[m, k] . w^T, bf16 out (`wide`: fp32): single-pass affine 4-bit (BM 16..128) or glm_mm.
+ fn lin(dr: *const Drafter, e: anytype, x: u64, w: df.Lin, out: u64, m: usize, wide: bool) !void {
+     switch (w) {
+         .bf16 => |t| try mm.matmul(&e.m.mm, e.stream, x, t.k, t, out, dr.part, m, wide, false),
+         .q4 => |q| {
+-            if (wide) return error.WideFromFourBits;
+             var a: cuda.Args = .{};
+             a.add(x);
+             a.add(@as(i32, @intCast(q.k)));
+             a.add(@as(i32, @intCast(q.k)));
+             a.add(dr.gs);
+             try go(dr.k.gsum, .{ .x = @intCast(m) }, 128, e, &a);
+-            var r0: usize = 0;
+-            while (r0 < m) : (r0 += 16) {
+-                const rows = @min(16, m - r0);
+-                try q4.matmul(&e.m.q4, e.stream, x + r0 * q.k * 2, q.k, dr.gs + r0 * (q.k / 64) * 4, q, out + r0 * q.n * 2, rows);
+-            }
++            try q4.matmulWide(&e.m.q4, e.stream, x, q.k, dr.gs, q, out, m, wide);
+         },
+     }
+ }
+@@ -147,7 +142,7 @@ pub fn pass(dr: *Drafter, e: anytype, S: usize, rank0: bool) !void {
+         }
+         if (dr.split) { // each rank's share of down's K as fp32 partials, gathered and summed in rank order
+             const bytes = M * D * 4;
+-            try linB(dr, e, dr.act, l.down, dr.sums + e.share.rank * bytes, M, true);
++            try lin(dr, e, dr.act, l.down, dr.sums + e.share.rank * bytes, M, true);
+             try gather(e, dr.sums, bytes);
+             var a: cuda.Args = .{};
+             a.add(dr.sums);
+@@ -155,17 +150,13 @@ pub fn pass(dr: *Drafter, e: anytype, S: usize, rank0: bool) !void {
+             a.add(@as(i32, @intCast(M)));
+             a.add(@as(i32, @intCast(dr.world)));
+             try go(dr.k.sumn, .{ .x = @intCast(M), .y = D / 1024 }, 256, e, &a);
+-        } else try linB(dr, e, dr.act, l.down, dr.a, M, false);
++        } else try lin(dr, e, dr.act, l.down, dr.a, M, false);
+         try conv(dr, e, dr.a, 1, l.m_base + 2 * D * 2, dr.x, true, M);
+     }
+     // every row through the drafts' 4-bit head (this rank's vocabulary), its 16 best, gathered; rank 0's projections
+     try glue.rmsnorm(set(e), e.stream, dr.x, D, dr.norm, dr.hn, D, dr.xs, df.EPS, M, D);
+     const head = e.w.draft_head.?;
+-    var r0: usize = 0;
+-    while (r0 < M) : (r0 += 16) {
+-        const rows = @min(16, M - r0);
+-        try q4.matmul(&e.m.q4, e.stream, dr.hn + r0 * D * 2, D, dr.xs + r0 * (D / 64) * 4, head, dr.logits + r0 * head.n * 2, rows);
+-    }
++    try q4.matmulWide(&e.m.q4, e.stream, dr.hn, D, dr.xs, head, dr.logits, M, false);
+     const chunks = (head.n + 4095) / 4096;
+     const nw = M * df.CW;
+     {
+diff --git a/zig/src/families/glm/dflash_load.zig b/zig/src/families/glm/dflash_load.zig
+index 4a9a84b..cf9d688 100644
+--- a/zig/src/families/glm/dflash_load.zig
++++ b/zig/src/families/glm/dflash_load.zig
+@@ -150,8 +150,8 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, e: anytype, dir: []const u8, ran
+     const ff = mlp.ff;
+     const small: u64 = 6 * 4096 * 2 + 2 * 128 * 2 + 2 * 2 * 2 * D * 2 + 16 * 256;
+     const per: u64 = if (bits == 4) 1 else 4; // quarter-bytes a weight: 4 bits (plus scales and biases below) or bf16
+-    const lin_elems: u64 = df.QKV * D + 2 * KVW * D + D * D + 2 * ff * D + 2 * KVW * D + 5 * D * D / df.LAYERS;
+-    const total: u64 = df.LAYERS * (lin_elems * per / 2 + lin_elems / 16 + D * ff * 2 + small + 32 * 256) + df.RANK * D * 2 + 2 * D * 2 + 64 * 256;
++    const lin_elems: u64 = df.QKV * D + 2 * KVW * D + D * D + 2 * ff * D + D * ff + 2 * KVW * D + 5 * D * D / df.LAYERS;
++    const total: u64 = df.LAYERS * (lin_elems * per / 2 + lin_elems / 16 + small + 32 * 256) + df.RANK * D * 2 + 2 * D * 2 + 64 * 256;
+     var wbuf = try cuda.DeviceBuffer.alloc(d, total);
+     errdefer wbuf.free();
+     var tmp = try cuda.DeviceBuffer.alloc(d, 2 * FF * D * 2); // the largest linear as stored
+@@ -188,10 +188,10 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, e: anytype, dir: []const u8, ran
+         const down = try layerName(&nb[3], i, "mlp.down_proj.weight");
+         if (split) { // this rank's share of the MLP width: gate and up rows, down columns, at rank * ff
+             lw.gu = try l.linear(&.{ gate, up }, &.{ FF, FF }, D, .{ rank * ff, ff, 0, D });
+-            lw.down = try l.linearB(&.{down}, &.{D}, FF, .{ 0, 0, rank * ff, ff });
++            lw.down = try l.linear(&.{down}, &.{D}, FF, .{ 0, 0, rank * ff, ff });
+         } else {
+             lw.gu = try l.linear(&.{ gate, up }, &.{ FF, FF }, D, null);
+-            lw.down = try l.linearB(&.{down}, &.{D}, FF, null);
++            lw.down = try l.linear(&.{down}, &.{D}, FF, null);
+         }
+         lw.a_proj = try l.linear(&.{try layerName(&nb[1], i, "attention_conv.kernel_projection.weight")}, &.{KVW}, D, null);
+         lw.m_proj = try l.linear(&.{try layerName(&nb[1], i, "mlp_conv.kernel_projection.weight")}, &.{KVW}, D, null);
+@@ -235,10 +235,9 @@ fn carve(dr: *Drafter, d: *const cuda.Driver, head_n: usize) !void {
+     const chunks: u64 = (head_n + 4095) / 4096;
+     var part: u64 = 16;
+     for (dr.layers) |l| {
+-        for ([_]df.Lin{ l.qkv, l.kv, l.o, l.gu, l.a_proj, l.m_proj }) |w| if (w == .bf16) {
++        for ([_]df.Lin{ l.qkv, l.kv, l.o, l.gu, l.down, l.a_proj, l.m_proj }) |w| if (w == .bf16) {
+             part = @max(part, mm.partBytes(64, w.bf16));
+         };
+-        part = @max(part, mm.partBytes(64, l.down));
+     }
+     if (dr.fc == .bf16) part = @max(part, mm.partBytes(64, dr.fc.bf16));
+     part = @max(part, mm.partBytes(64, dr.hproj));
+-- 
+2.43.0
+

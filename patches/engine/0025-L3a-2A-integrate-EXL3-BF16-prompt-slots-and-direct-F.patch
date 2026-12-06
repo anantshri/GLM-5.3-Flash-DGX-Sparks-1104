@@ -1,0 +1,740 @@
+From 968e1a339e38a6851fddf8ee4c805347326e5745 Mon Sep 17 00:00:00 2001
+From: aleka07 <alikhan.amirkhan@gmail.com>
+Date: Sat, 5 Dec 2026 02:41:32 +0500
+Subject: [PATCH 25/34] L3a-2A+: integrate EXL3 BF16 prompt slots and direct
+ FP32 shared combine (TF_GLM_EXL3_BF16_SLOTS=0)
+
+---
+ zig/glm_exl3_prompt_host.zig             | 53 ++++++++++++-
+ zig/kernels/cuda/exl3_experts.cu         | 56 ++++++++++++++
+ zig/kernels/cuda/glm_glue_rows.cuh       | 30 ++++++++
+ zig/src/cuda/exl3_prompt.zig             | 18 ++++-
+ zig/src/families/glm/cuda_engine.zig     |  6 +-
+ zig/src/families/glm/cuda_exl3.zig       | 12 ++-
+ zig/src/families/glm/cuda_forward.zig    |  3 +-
+ zig/src/families/glm/cuda_glue.zig       |  8 ++
+ zig/src/families/glm/cuda_kv8_test.zig   | 95 ++++++++++++++++++++++++
+ zig/src/families/glm/cuda_moe.zig        | 17 ++++-
+ zig/src/families/glm/cuda_prompts.zig    |  3 +
+ zig/src/families/glm/cuda_ranks.zig      | 12 +++
+ zig/src/families/glm/cuda_ranks_test.zig | 27 ++++++-
+ zig/src/families/glm/cuda_state.zig      | 34 +++++++--
+ 14 files changed, 357 insertions(+), 17 deletions(-)
+
+diff --git a/zig/glm_exl3_prompt_host.zig b/zig/glm_exl3_prompt_host.zig
+index 95d705e..f8d457f 100644
+--- a/zig/glm_exl3_prompt_host.zig
++++ b/zig/glm_exl3_prompt_host.zig
+@@ -9,6 +9,8 @@ const Record = struct {
+     var copies: usize = 0;
+     var up: usize = 0;
+     var down: usize = 0;
++    var down_bf16: usize = 0;
++    var down_k6_bf16: usize = 0;
+     var decode: usize = 0;
+     var rot_shared: usize = 0;
+     var rot_full: usize = 0;
+@@ -28,6 +30,8 @@ const Record = struct {
+         copies = 0;
+         up = 0;
+         down = 0;
++        down_bf16 = 0;
++        down_k6_bf16 = 0;
+         decode = 0;
+         rot_shared = 0;
+         rot_full = 0;
+@@ -61,6 +65,16 @@ const Record = struct {
+                 skip[down] = arg(i32, args, 9);
+                 down += 1;
+             },
++            26 => {
++                outputs[down_bf16] = arg(u64, args, 6);
++                skip[down_bf16] = arg(i32, args, 9);
++                down_bf16 += 1;
++            },
++            27 => {
++                outputs[down_k6_bf16] = arg(u64, args, 6);
++                skip[down_k6_bf16] = arg(i32, args, 9);
++                down_k6_bf16 += 1;
++            },
+             9 => decode += 1,
+             14 => {
+                 decode_outputs[decode_combines] = arg(u64, args, 3);
+@@ -89,7 +103,7 @@ fn run(rows: usize, prompt: bool, shared: bool, count: usize) !void {
+     k.grouped_mcg_k8 = Record.function(&d, 23);
+     k.grouped_mcg_shx = Record.function(&d, 24);
+     k.grouped_mcg_k8_shx = Record.function(&d, 25);
+-    k.prompt = .{ .rotate = Record.function(&d, 6), .gateup = Record.function(&d, 7), .down = Record.function(&d, 8), .gateup_k6 = Record.function(&d, 21), .down_k6 = Record.function(&d, 22) };
++    k.prompt = .{ .rotate = Record.function(&d, 6), .gateup = Record.function(&d, 7), .down = Record.function(&d, 8), .gateup_k6 = Record.function(&d, 21), .down_k6 = Record.function(&d, 22), .down_bf16 = Record.function(&d, 26), .down_k6_bf16 = Record.function(&d, 27) };
+     var ek: glm.experts.Kernels = undefined;
+     inline for (.{ "plan_small", "plan_rows", "plan_rank", "plan_offsets", "plan_scatter", "plan_rank_rows", "plan_scatter_rows" }, .{ 1, 18, 2, 3, 4, 19, 20 }) |field, id| @field(ek.router, field) = Record.function(&d, id);
+     const w = glm.exl3.Experts{ .gt = 101, .ut = 102, .dt = 103, .k2 = 104, .suh_g = 105, .suh_u = 106, .svh_g = 107, .svh_u = 108, .suh_d = 109, .svh_d = 110, .shx = shared };
+@@ -185,3 +199,40 @@ test "GLM EXL3 prompt: shared-id guards precede payload loads and late-guard con
+     try t.expect(!guarded(bad, "tf_exl3_prompt_gu_k6(", "prompt_gu<"));
+     try t.expect(!guarded(bad, "#define TF_EXL3_PROMPT_DOWN_HEAD()", "members[first"));
+ }
++
++test "GLM EXL3 prompt: L3a-2A+ BF16 slots advances ey by 2B/elem, picks k6/k8 bf16 kernels, and refuses fallback" {
++    var d: cuda.Driver = undefined;
++    d.api.cuLaunchKernel = Record.launch;
++    d.api.cuMemcpy2DAsync_v2 = Record.copy;
++    var k: glm.exl3.Kernels = undefined;
++    inline for (.{ "group", "rot_in", "gateup", "down_combine" }, .{ 9, 5, 13, 14 }) |field, id| @field(k, field) = Record.function(&d, id);
++    k.grouped = .{ Record.function(&d, 10), Record.function(&d, 11), Record.function(&d, 12) };
++    k.grouped_mcg_k8 = Record.function(&d, 23);
++    k.grouped_mcg_shx = Record.function(&d, 24);
++    k.grouped_mcg_k8_shx = Record.function(&d, 25);
++    k.prompt = .{ .rotate = Record.function(&d, 6), .gateup = Record.function(&d, 7), .down = Record.function(&d, 8), .gateup_k6 = Record.function(&d, 21), .down_k6 = Record.function(&d, 22), .down_bf16 = Record.function(&d, 26), .down_k6_bf16 = Record.function(&d, 27) };
++    var ek: glm.experts.Kernels = undefined;
++    inline for (.{ "plan_small", "plan_rows", "plan_rank", "plan_offsets", "plan_scatter", "plan_rank_rows", "plan_scatter_rows" }, .{ 1, 18, 2, 3, 4, 19, 20 }) |field, id| @field(ek.router, field) = Record.function(&d, id);
++    const sc = glm.exl3.Scratch{ .picks = 0x100000000, .xg = 0, .xu = 0, .z = 0 };
++    const plan = cuda.grouped.Plan{ .members = 201, .items = 202, .counts = 203, .rank = 204, .hist = 205 };
++
++    // 4-bit across 4096 boundary -> down_bf16 with 2B/elem stride
++    var w = glm.exl3.Experts{ .gt = 101, .ut = 102, .dt = 103, .k2 = 104, .suh_g = 105, .suh_u = 106, .svh_g = 107, .svh_u = 108, .suh_d = 109, .svh_d = 110, .shx = true };
++    Record.reset();
++    try glm.exl3.runFormat(&k, &ek, .{ .d = &d, .handle = null }, w, sc, plan, 0x200000000, 512, 0x300000000, 9, 4102, 288, 512, 256, 7, true, 0x400000000, 0, true);
++    try t.expectEqual(@as(usize, 0), Record.down);
++    try t.expectEqual(@as(usize, 2), Record.down_bf16);
++    try t.expectEqual(@as(u64, 0x400000000), Record.outputs[0]);
++    try t.expectEqual(@as(u64, 0x400000000 + 4096 * 9 * 512 * 2), Record.outputs[1]);
++
++    // 3-bit down -> down_k6_bf16
++    w.uniform_d = 6;
++    Record.reset();
++    try glm.exl3.runFormat(&k, &ek, .{ .d = &d, .handle = null }, w, sc, plan, 0x200000000, 512, 0x300000000, 9, 64, 288, 512, 256, 7, true, 0x400000000, 0, true);
++    try t.expectEqual(@as(usize, 1), Record.down_k6_bf16);
++
++    // Fallback paths MUST refuse bf16_slots=true (Red Gate 1)
++    try t.expectError(error.Exl3Shape, glm.exl3.runFormat(&k, &ek, .{ .d = &d, .handle = null }, w, sc, plan, 0x200000000, 512, 0x300000000, 9, 64, 288, 512, 256, 7, false, 0x400000000, 0, true));
++    w.uniform_d = 0; // mixed-width layer ineligible for prompt kernels
++    try t.expectError(error.Exl3Shape, glm.exl3.runFormat(&k, &ek, .{ .d = &d, .handle = null }, w, sc, plan, 0x200000000, 512, 0x300000000, 9, 64, 288, 512, 256, 7, true, 0x400000000, 0, true));
++}
+diff --git a/zig/kernels/cuda/exl3_experts.cu b/zig/kernels/cuda/exl3_experts.cu
+index 5cc401e..90e6d77 100644
+--- a/zig/kernels/cuda/exl3_experts.cu
++++ b/zig/kernels/cuda/exl3_experts.cu
+@@ -400,4 +400,60 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_down_k6(cons
+     TF_EXL3_PROMPT_DOWN_HEAD()
+     prompt_down<6>(Xd, Td, svh_d, y, K, D, smem_raw, rows_sh, cb, e, cnt, warp, lane);
+ }
++
++// L3a-2A+: BF16 slot writer (coalesced 8-byte uint2 store per lane -> 256 B/warp), halving prompt s.ey traffic & bytes.
++template <int K2>
++__device__ __forceinline__ void prompt_down_bf16(const half* __restrict__ Xd, const uint64_t* __restrict__ Td, const half* __restrict__ svh_d,
++        __nv_bfloat16* __restrict__ y, int K, int D, unsigned char* smem_raw, const int* rows_sh, int cb, int e, int cnt, int warp, int lane) {
++    float acc[TMT][TNB][4];
++    tmain<1, TPM, K2>(Xd, Xd, Td, Td, rows_sh, cnt, e, K, D >> 4, cb, 1, reinterpret_cast<half*>(smem_raw), acc);
++    float* Ed = reinterpret_cast<float*>(smem_raw);
++    for (int hf = 0; hf < 2 && hf * TPH < cnt; ++hf) {
++        if (hf) __syncthreads();
++        tspill(Ed, DN_ES, warp * TMT * 16, acc, hf);
++        __syncthreads();
++        for (int i = warp; i < TPH && hf * TPH + i < cnt; i += TNW) {
++            const int p = rows_sh[hf * TPH + i];
++#pragma unroll
++            for (int blk = 0; blk < 2; ++blk) {
++                const int n = cb * 256 + blk * 128 + 4 * lane;
++                float v[4];
++#pragma unroll
++                for (int j = 0; j < 4; ++j) v[j] = Ed[(size_t)i * DN_ES + blk * 128 + 4 * lane + j];
++                fwht128(v, lane);
++                const half* sh = svh_d + (size_t)e * D + n;
++                const __nv_bfloat162 h0 = __floats2bfloat162_rn(
++                    v[0] * HAD_SCALE * __half2float(sh[0]),
++                    v[1] * HAD_SCALE * __half2float(sh[1]));
++                const __nv_bfloat162 h1 = __floats2bfloat162_rn(
++                    v[2] * HAD_SCALE * __half2float(sh[2]),
++                    v[3] * HAD_SCALE * __half2float(sh[3]));
++                uint2 packed;
++                packed.x = *reinterpret_cast<const uint32_t*>(&h0);
++                packed.y = *reinterpret_cast<const uint32_t*>(&h1);
++                *reinterpret_cast<uint2*>(y + (size_t)p * D + n) = packed;
++            }
++        }
++    }
++}
++
++extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_down_bf16(const half* __restrict__ Xd, const uint64_t* __restrict__ Td,
++        const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_d,
++        __nv_bfloat16* __restrict__ y, int K, int D, int skip) {
++
++    __shared__ __align__(16) unsigned char smem_raw[tsmem_bytes<8>()];
++    __shared__ int rows_sh[TPM];
++    TF_EXL3_PROMPT_DOWN_HEAD()
++    prompt_down_bf16<8>(Xd, Td, svh_d, y, K, D, smem_raw, rows_sh, cb, e, cnt, warp, lane);
++}
++
++extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_down_k6_bf16(const half* __restrict__ Xd, const uint64_t* __restrict__ Td,
++        const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_d,
++        __nv_bfloat16* __restrict__ y, int K, int D, int skip) {
++
++    __shared__ __align__(16) unsigned char smem_raw[tsmem_bytes<6>()];
++    __shared__ int rows_sh[TPM];
++    TF_EXL3_PROMPT_DOWN_HEAD()
++    prompt_down_bf16<6>(Xd, Td, svh_d, y, K, D, smem_raw, rows_sh, cb, e, cnt, warp, lane);
++}
+ #undef TF_EXL3_PROMPT_DOWN_HEAD
+diff --git a/zig/kernels/cuda/glm_glue_rows.cuh b/zig/kernels/cuda/glm_glue_rows.cuh
+index 999f25c..d00acb8 100644
+--- a/zig/kernels/cuda/glm_glue_rows.cuh
++++ b/zig/kernels/cuda/glm_glue_rows.cuh
+@@ -143,6 +143,36 @@ extern "C" __global__ void tf_glm_combine(
+   *reinterpret_cast<float4*>(o + 4) = make_float4(a[4], a[5], a[6], a[7]);
+ }
+ 
++// L3a-2A+ fused combine: reads routed BF16 slots 0..(top_k-1) from y and adds FP32 shared `sy` directly (no put_slot).
++// Preserves `if (w == 0.0f) continue;` BEFORE loading y for L6 pruned-slot NaN/uninit safety.
++extern "C" __global__ void tf_glm_combine_bf16_shared(
++        const __nv_bfloat16* y, const float* sy, const float* wts, float* out, int64_t d, int slots, int top_k) {
++  glm_pdl::enter();
++  const int64_t c = glm_glue::col8();
++  if (c >= d) return;
++  const int64_t r = blockIdx.x;
++  float a[8] = {};
++  for (int k = 0; k < top_k; ++k) {
++    const float w = wts[r * slots + k];
++    if (w == 0.0f) continue;
++    const int64_t i = (r * slots + k) * d + c;
++    float v[8];
++    glm_glue::ld8(y + i, v);
++#pragma unroll
++    for (int j = 0; j < 8; ++j) a[j] = __fmaf_rn(v[j], w, a[j]);
++  }
++  const float ws = wts[r * slots + top_k];
++  if (ws != 0.0f) {
++    float sv[8];
++    glm_glue::ld8(sy + r * d + c, sv);
++#pragma unroll
++    for (int j = 0; j < 8; ++j) a[j] = __fmaf_rn(sv[j], ws, a[j]);
++  }
++  float* o = out + r * d + c;
++  *reinterpret_cast<float4*>(o) = make_float4(a[0], a[1], a[2], a[3]);
++  *reinterpret_cast<float4*>(o + 4) = make_float4(a[4], a[5], a[6], a[7]);
++}
++
+ // glue._router_sum and qmm._reduce: ks slices of `total` fp32 added in order (fp32 or bf16 out), 8 values a thread.
+ extern "C" __global__ void tf_glm_slice_sum(const float* part, void* out, int64_t total, int ks, int f32) {
+   glm_pdl::enter();
+diff --git a/zig/src/cuda/exl3_prompt.zig b/zig/src/cuda/exl3_prompt.zig
+index 8720cda..1d06feb 100644
+--- a/zig/src/cuda/exl3_prompt.zig
++++ b/zig/src/cuda/exl3_prompt.zig
+@@ -64,9 +64,11 @@ fn i(n: usize) i32 {
+ pub const Kernels = struct {
+     rotate: Function,
+     gateup: Function, // 4-bit gate and up
+-    down: Function, // 4-bit down
++    down: Function, // 4-bit down (fp32 slots)
+     gateup_k6: Function, // 3-bit gate and up, gateup's arguments
+-    down_k6: Function, // 3-bit down, down's arguments
++    down_k6: Function, // 3-bit down (fp32 slots), down's arguments
++    down_bf16: Function = undefined, // 4-bit down (bf16 slots, L3a-2A+)
++    down_k6_bf16: Function = undefined, // 3-bit down (bf16 slots, L3a-2A+)
+     pub fn resolve(mod: Module) !Kernels {
+         return .{
+             .rotate = try mod.function("tf_exl3_prompt_rotate"),
+@@ -74,10 +76,16 @@ pub const Kernels = struct {
+             .down = try mod.function("tf_exl3_prompt_down"),
+             .gateup_k6 = try mod.function("tf_exl3_prompt_gu_k6"),
+             .down_k6 = try mod.function("tf_exl3_prompt_down_k6"),
++            .down_bf16 = try mod.function("tf_exl3_prompt_down_bf16"),
++            .down_k6_bf16 = try mod.function("tf_exl3_prompt_down_k6_bf16"),
+         };
+     }
+     /// `skip` is the shared expert's id, equal to the routed count; its output slot stays owned by the caller.
+     pub fn run(k: Kernels, e: *const ex.Experts, router: grouped.Router, s: Stream, l: ex.Layer, x: u64, stride: usize, picks: u64, rows: usize, sc: Scratch, p: grouped.Plan, y: u64, skip: ?usize) !void {
++        return k.runFormat(e, router, s, l, x, stride, picks, rows, sc, p, y, skip, false);
++    }
++    /// `run` selecting either FP32 (`bf16_slots == false`) or BF16 (`bf16_slots == true`) per-slot down outputs.
++    pub fn runFormat(k: Kernels, e: *const ex.Experts, router: grouped.Router, s: Stream, l: ex.Layer, x: u64, stride: usize, picks: u64, rows: usize, sc: Scratch, p: grouped.Plan, y: u64, skip: ?usize, bf16_slots: bool) !void {
+         if (!eligible(l) or rows == 0 or rows > sc.rows or stride < l.dims or stride > std.math.maxInt(i32)) return error.Exl3Shape;
+         _ = try bytes(l, rows, sc.slots);
+         if (skip) |id| if (id != l.experts or l.experts == grouped.max_experts) return error.Exl3Shape;
+@@ -95,7 +103,11 @@ pub const Kernels = struct {
+         }
+         const items = grouped.maxItems(pairs, count, tile);
+         try go(if (w.gu == 6) k.gateup_k6 else k.gateup, s, .{ l.width / 128, items, 1 }, 256, .{ sc.xg, sc.xu, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), i(if (l.shared_input) sc.slots else 1), l.limit, l.act_mode, skip_id });
+-        try go(if (w.d == 6) k.down_k6 else k.down, s, .{ l.dims / 256, items, 1 }, 256, .{ sc.xd, l.down, p.items, p.counts, p.members, l.svh_d, y, i(l.width), i(l.dims), skip_id });
++        const down_fn = if (bf16_slots)
++            (if (w.d == 6) k.down_k6_bf16 else k.down_bf16)
++        else
++            (if (w.d == 6) k.down_k6 else k.down);
++        try go(down_fn, s, .{ l.dims / 256, items, 1 }, 256, .{ sc.xd, l.down, p.items, p.counts, p.members, l.svh_d, y, i(l.width), i(l.dims), skip_id });
+     }
+ };
+ 
+diff --git a/zig/src/families/glm/cuda_engine.zig b/zig/src/families/glm/cuda_engine.zig
+index 6299586..1ffce6b 100644
+--- a/zig/src/families/glm/cuda_engine.zig
++++ b/zig/src/families/glm/cuda_engine.zig
+@@ -208,7 +208,7 @@ pub const Engine = struct {
+             e.free(0);
+             e.seqs.deinit(gpa);
+         }
+-        e.bp = try fw.Buffers.init(d, &e.w, prompt_solo.bufferRows(o.settings.solo), true, o.capacity);
++        e.bp = try fw.Buffers.initWith(d, &e.w, prompt_solo.bufferRows(o.settings.solo), true, o.capacity, .{ .exl3_bf16_slots = o.settings.exl3_bf16_slots });
+         errdefer e.bp.deinit();
+         if (o.settings.solo and rank == 0) std.log.info("glm: prompt passes of {d} rows, {d} while another stream decodes", .{ fw.solo_rows, fw.prefill_rows });
+         if (world > 1 and rank == 0) std.log.info("glm: a prompt chunk's exchanges in {d} row pieces", .{o.settings.pieces});
+@@ -297,7 +297,7 @@ pub const Engine = struct {
+     pub fn view(e: *Engine, b: *fw.Buffers, out: *[1]fw.Rank) fw.Forward {
+         out.* = .{.{ .w = &e.w, .st = &e.cur.st, .b = b }};
+         const im: ?fw.ImageRows = if (e.images) |v| .{ .v = v, .slot = e.slot } else null;
+-        return .{ .d = e.d, .m = &e.m, .stream = e.stream, .ranks = out, .exchange = e.exchange(), .pieces = prompt_pair.piecesOf(e, b), .split = e.settings.split, .ring = e.settings.ring, .kda_wide = e.settings.kda_wide, .images = im, .taps = if (e.drafter) |dr| dr.taps(b == &e.bp) else null, .l2pf = if (e.l2pf) |*p| p else null, .kv = e.kvCtx(), .topk_tau = e.settings.topk_tau, .topk_min = e.settings.topk_min, .topk_renorm = e.settings.topk_renorm, .mla_fused = e.settings.mla_fused, .latent_mma = e.settings.latent_mma };
++        return .{ .d = e.d, .m = &e.m, .stream = e.stream, .ranks = out, .exchange = e.exchange(), .pieces = prompt_pair.piecesOf(e, b), .split = e.settings.split, .ring = e.settings.ring, .kda_wide = e.settings.kda_wide, .images = im, .taps = if (e.drafter) |dr| dr.taps(b == &e.bp) else null, .l2pf = if (e.l2pf) |*p| p else null, .kv = e.kvCtx(), .topk_tau = e.settings.topk_tau, .topk_min = e.settings.topk_min, .topk_renorm = e.settings.topk_renorm, .mla_fused = e.settings.mla_fused, .latent_mma = e.settings.latent_mma, .exl3_bf16_slots = e.settings.exl3_bf16_slots };
+     }
+ 
+     /// TF_GLM_KV_SHARD: the exchange room for owner-computed attention (a prompt chunk's rows of this rank's heads,
+@@ -535,7 +535,7 @@ pub const Engine = struct {
+             rows += p.ids.len;
+         }
+         var one: [1]fw.Rank = .{.{ .w = &e.w, .st = segs[0].st, .b = b, .segs = segs[0..parts.len] }};
+-        const f: fw.Forward = .{ .d = e.d, .m = &e.m, .stream = e.stream, .ranks = &one, .exchange = e.exchange(), .pieces = null, .split = e.settings.split, .ring = e.settings.ring, .kda_wide = e.settings.kda_wide, .taps = if (e.drafter) |dr| dr.taps(false) else null, .l2pf = if (e.l2pf) |*p| p else null, .kv = e.kvCtx(), .topk_tau = e.settings.topk_tau, .topk_min = e.settings.topk_min, .topk_renorm = e.settings.topk_renorm, .mla_fused = e.settings.mla_fused, .latent_mma = e.settings.latent_mma };
++        const f: fw.Forward = .{ .d = e.d, .m = &e.m, .stream = e.stream, .ranks = &one, .exchange = e.exchange(), .pieces = null, .split = e.settings.split, .ring = e.settings.ring, .kda_wide = e.settings.kda_wide, .taps = if (e.drafter) |dr| dr.taps(false) else null, .l2pf = if (e.l2pf) |*p| p else null, .kv = e.kvCtx(), .topk_tau = e.settings.topk_tau, .topk_min = e.settings.topk_min, .topk_renorm = e.settings.topk_renorm, .mla_fused = e.settings.mla_fused, .latent_mma = e.settings.latent_mma, .exl3_bf16_slots = e.settings.exl3_bf16_slots };
+         try f.run(@ptrCast(ids[0..rows]));
+         if (e.drafter) |dr| for (parts, segs[0..parts.len], 0..) |p, g, i| try dr.noteVerify(p.slot, g.row0, g.rows, g.st.pos, i == 0);
+         for (parts, segs[0..parts.len]) |p, g| {
+diff --git a/zig/src/families/glm/cuda_exl3.zig b/zig/src/families/glm/cuda_exl3.zig
+index 965869d..8b4b78f 100644
+--- a/zig/src/families/glm/cuda_exl3.zig
++++ b/zig/src/families/glm/cuda_exl3.zig
+@@ -272,20 +272,30 @@ pub fn scratchBytes(rows: usize, dims: usize, width: usize, prefill: bool, shx:
+ pub fn mostScratch(most: *[4]usize, rows: usize, dims: usize, width: usize, prefill: bool, w: Experts) void {
+     for (most, scratchFor(rows, dims, width, prefill, w)) |*m, v| m.* = @max(m.*, v);
+ }
++/// Whether `w`'s EXL3 routed experts are eligible for the transposed prompt kernels (and therefore BF16 prompt slots).
++pub fn promptEligible(w: Experts, count: usize, dims: usize, width: usize) bool {
++    return common.prompt.eligible(layer(w, count, dims, width, 0));
++}
+ pub fn run(k: *const Kernels, ek: *const experts.Kernels, stream: cuda.Stream, w: Experts, sc: Scratch, plan_buf: cuda.grouped.Plan, x: u64, x_stride: usize, picks: u64, slots: usize, rows: usize, count: usize, dims: usize, width: usize, limit: f32, prompt: bool, ey: u64, xd: u64) !void {
++    return runFormat(k, ek, stream, w, sc, plan_buf, x, x_stride, picks, slots, rows, count, dims, width, limit, prompt, ey, xd, false);
++}
++pub fn runFormat(k: *const Kernels, ek: *const experts.Kernels, stream: cuda.Stream, w: Experts, sc: Scratch, plan_buf: cuda.grouped.Plan, x: u64, x_stride: usize, picks: u64, slots: usize, rows: usize, count: usize, dims: usize, width: usize, limit: f32, prompt: bool, ey: u64, xd: u64, bf16_slots: bool) !void {
+     _ = xd;
+     if (slots != top_k + 1) return error.UnsupportedTopK;
+     if (dims % 256 != 0 or width % 128 != 0) return error.UnreadableExl3;
+     const l = layer(w, count, dims, width, limit);
+     if (prompt and common.prompt.eligible(l)) {
+         const scratch = try common.prompt.scratch(sc.picks, l, @min(rows, prompt_rows), slots);
++        const eb: usize = if (bf16_slots) 2 else 4;
+         var at: usize = 0;
+         while (at < rows) : (at += prompt_rows) {
+             const n: usize = @min(prompt_rows, rows - at);
+-            try k.prompt.run(k, ek.router, stream, l, x + at * x_stride * 2, x_stride, picks + at * slots * 4, n, scratch, plan_buf, ey + at * slots * dims * 4, count);
++            try k.prompt.runFormat(k, ek.router, stream, l, x + at * x_stride * 2, x_stride, picks + at * slots * 4, n, scratch, plan_buf, ey + at * slots * dims * eb, count, bf16_slots);
+         }
+         return;
+     }
++    // Red Gate 1 guardrail: groupedDirect writes FP32 slots; refuse any caller attempting BF16 slots on the fallback path.
++    if (bf16_slots) return error.Exl3Shape;
+     return groupedDirect(k, stream, l, sc, x, x_stride, picks, slots, rows, dims, ey);
+ }
+ 
+diff --git a/zig/src/families/glm/cuda_forward.zig b/zig/src/families/glm/cuda_forward.zig
+index 8b45539..acb3978 100644
+--- a/zig/src/families/glm/cuda_forward.zig
++++ b/zig/src/families/glm/cuda_forward.zig
+@@ -165,6 +165,7 @@ pub const Forward = struct {
+     topk_renorm: bool = true, // TF_GLM_TOPK_RENORM: renormalize kept routed weights before scaling
+     mla_fused: bool = true, // TF_GLM_MLA_FUSED: bit-exact pipelined non-split-K FP8 paged MLA prefill
+     latent_mma: bool = true, // TF_GLM_LATENT_MMA: batched BF16 MMA absorb_q/expand_v on prompt
++    exl3_bf16_slots: bool = false, // TF_GLM_EXL3_BF16_SLOTS: EXL3 BF16 prompt slots + FP32 shared combine
+ 
+     /// TF_GLM_L2PF on this forward: a decode window of this process's one rank (a prompt chunk reads at full rate).
+     pub fn prefetch(f: *const Forward) ?*const l2pf_mod.L2pf {
+@@ -264,7 +265,7 @@ pub const Forward = struct {
+     }
+ 
+     fn moeKernels(f: *const Forward) moe.Kernels {
+-        return .{ .set = f.set(), .experts = &f.m.experts, .exl3 = &f.m.exl3, .put_slot = f.m.put_slot, .prof = f.prof, .topk_tau = f.topk_tau, .topk_min = f.topk_min, .topk_renorm = f.topk_renorm };
++        return .{ .set = f.set(), .experts = &f.m.experts, .exl3 = &f.m.exl3, .put_slot = f.m.put_slot, .prof = f.prof, .topk_tau = f.topk_tau, .topk_min = f.topk_min, .topk_renorm = f.topk_renorm, .exl3_bf16_slots = f.exl3_bf16_slots };
+     }
+ 
+     pub const Site = enum { mixer, ffn };
+diff --git a/zig/src/families/glm/cuda_glue.zig b/zig/src/families/glm/cuda_glue.zig
+index e98dff8..37f5145 100644
+--- a/zig/src/families/glm/cuda_glue.zig
++++ b/zig/src/families/glm/cuda_glue.zig
+@@ -35,6 +35,7 @@ pub const Kernels = struct {
+     rank_sum: cuda.Function,
+     hc_post: cuda.Function,
+     combine: cuda.Function,
++    combine_bf16_shared: cuda.Function,
+     slice_sum: cuda.Function,
+     top1: cuda.Function,
+     top1_sums: cuda.Function,
+@@ -220,6 +221,13 @@ pub fn combine(set: Set, stream: cuda.Stream, y: u64, y_f32: bool, wts: u64, out
+     try rows8Launch(set.glue.combine, stream, &a, rows, d, .{ y, out });
+ }
+ 
++/// L3a-2A+ fused combine: sums routed BF16 slots 0..(top_k-1) from `y` with FP32 shared `sy` (no put_slot).
++pub fn combineBf16Shared(set: Set, stream: cuda.Stream, y: u64, sy: u64, wts: u64, out: u64, rows: usize, d: usize, slots: usize, top_k: usize) !void {
++    var a: cuda.Args = .{};
++    inline for (.{ y, sy, wts, out, i64of(d), cint(slots), cint(top_k) }) |v| a.add(v);
++    try rows8Launch(set.glue.combine_bf16_shared, stream, &a, rows, d, .{ y, sy, out });
++}
++
+ /// K blocks of the hyper-connection mixing dots (glue.HC_BLOCKS): fixed by the shape, like the router's slices.
+ pub const hc_blocks = 16;
+ 
+diff --git a/zig/src/families/glm/cuda_kv8_test.zig b/zig/src/families/glm/cuda_kv8_test.zig
+index 6839050..7beb76f 100644
+--- a/zig/src/families/glm/cuda_kv8_test.zig
++++ b/zig/src/families/glm/cuda_kv8_test.zig
+@@ -663,3 +663,98 @@ test "GLM FP8 KV: absorbQ and expandV MMA dispatch strictly on prompt flag and r
+         try t.expectEqual(@as(u32, 128), Rec.blocks[1]);
+     }
+ }
++
++test "GLM FP8 KV: L3a-2A+ shrinks bp.moe.ey ONLY when every EXL3 MoE layer is prompt-eligible and skips put_slot in fill" {
++    const glue = @import("cuda_glue.zig");
++    const moe = @import("cuda_moe.zig");
++    const exl3 = @import("cuda_exl3.zig");
++    var d = Fake.driver();
++    var layers: [2]weights.Layer = undefined;
++    var w: weights.Weights = undefined;
++    w.config = .{};
++    w.share = try shard.Share.of(&w.config, 0, 2);
++    w.mtp = null;
++    const eligible_exl3: exl3.Experts = .{ .gt = 0, .ut = 0, .dt = 0, .suh_g = 0, .suh_u = 0, .svh_g = 0, .svh_u = 0, .suh_d = 0, .svh_d = 0, .k2 = 0, .uniform_gu = 8, .uniform_d = 8, .shx = true };
++    var mixed_exl3 = eligible_exl3;
++    mixed_exl3.uniform_d = 0;
++    for (&layers) |*l| {
++        l.mixer = .{ .kda = .{ .proj = .{ .bf16 = 0 }, .fb = 0, .gb = 0, .o = .{ .bf16 = 0 }, .conv_w = 0, .a_log = 0, .dt_bias = 0, .norm_w = 0, .eps = 1e-6, .lower = -5, .heads = w.share.kda.len(), .dims = w.config.hidden } };
++        l.ffn = .{ .moe = .{ .router = 0, .bias = 0, .routed = .{ .format = .exl3, .up = 0, .down = 0, .dims = w.config.hidden, .width = w.share.moe.len(), .experts = w.config.experts, .limit = 7 }, .exl3 = eligible_exl3, .count = w.config.experts, .shared_gu = .{ .bf16 = 0 }, .shared_down = .{ .bf16 = 0 }, .shared = w.share.shared.len(), .top_k = w.config.topk, .scale = 1, .norm = true } };
++    }
++    w.layers = &layers;
++
++    // Default (exl3_bf16_slots=false): full FP32 ey
++    var bp_fp32 = try state.Buffers.initWith(&d, &w, 64, true, 8256, .{ .exl3_bf16_slots = false });
++    defer bp_fp32.deinit();
++    // All eligible + exl3_bf16_slots=true: halves bp.moe.ey safely
++    var bp_bf16 = try state.Buffers.initWith(&d, &w, 64, true, 8256, .{ .exl3_bf16_slots = true });
++    defer bp_bf16.deinit();
++    const ey_delta = 64 * (w.config.topk + 1) * w.config.hidden * 2;
++    try t.expectEqual(ey_delta, bp_fp32.arena.buf.len - bp_bf16.arena.buf.len);
++    // Decode buffer NEVER shrinks ey
++    try t.expect(!state.Buffers.allPromptBf16Ey(&w, false, true));
++
++    // One mixed/ineligible layer: MUST keep full FP32 ey (Red Gate 1 fallback safety)
++    layers[1].ffn.moe.exl3 = mixed_exl3;
++    try t.expect(!state.Buffers.allPromptBf16Ey(&w, true, true));
++    var bp_mixed = try state.Buffers.initWith(&d, &w, 64, true, 8256, .{ .exl3_bf16_slots = true });
++    defer bp_mixed.deinit();
++    try t.expectEqual(bp_fp32.moe.sgu - bp_fp32.moe.ey, bp_mixed.moe.sgu - bp_mixed.moe.ey);
++    try t.expectEqual(@as(u64, 64 * (w.config.topk + 1) * w.config.hidden * 4), bp_mixed.moe.sgu - bp_mixed.moe.ey);
++    try t.expectEqual(@as(u64, 64 * (w.config.topk + 1) * w.config.hidden * 2), bp_bf16.moe.sgu - bp_bf16.moe.ey);
++
++    // moe.fill piece-offset + combine_bf16_shared verification (skips put_slot!)
++    var ld: cuda.Driver = undefined;
++    var ks: glue.Kernels = undefined;
++    recording(&ld, &ks);
++    Rec.arity[kid(ks.combine_bf16_shared)] = 7;
++    Rec.arity[kid(ks.combine)] = 6;
++    const put_slot: cuda.Function = .{ .d = &ld, .handle = @ptrFromInt(99) };
++    const stream: cuda.Stream = .{ .d = &ld, .handle = null };
++    var sc = std.mem.zeroes(moe.Scratch);
++    sc.ey = 0x10000;
++    sc.sy = 0x80000;
++    sc.wts = 0x90000;
++    sc.sgu = 0xA0000;
++    sc.sact = 0xB0000;
++    sc.sxs = 0xC0000;
++    const mk: moe.Kernels = .{ .set = .{ .glue = &ks, .prompt = true }, .experts = undefined, .exl3 = undefined, .put_slot = put_slot, .exl3_bf16_slots = true };
++    const layer_ok = layers[0].ffn.moe;
++    const lo: usize = 16;
++    const hi: usize = 32;
++    Rec.n = 0;
++    try moe.fill(mk, stream, layer_ok, sc, 0x20000, 4096, lo, hi, true, 0xD0000);
++    var saw_put_slot: usize = 0;
++    var saw_cb_sh: usize = 0;
++    for (0..Rec.n) |i| {
++        if (Rec.ids[i] == 99) saw_put_slot += 1;
++        if (Rec.ids[i] == kid(ks.combine_bf16_shared)) {
++            saw_cb_sh += 1;
++            try t.expectEqual(@as(u64, sc.ey + lo * 9 * 4096 * 2), Rec.args[i][0]);
++            try t.expectEqual(@as(u64, sc.sy + lo * 4096 * 4), Rec.args[i][1]);
++            try t.expectEqual(@as(u64, sc.wts + lo * 9 * 4), Rec.args[i][2]);
++            try t.expectEqual(@as(u64, 0xD0000), Rec.args[i][3]);
++            try t.expectEqual(@as(u64, 4096), Rec.args[i][4]);
++            try t.expectEqual(@as(u32, 9), Rec.word(i, 5));
++            try t.expectEqual(@as(u32, 8), Rec.word(i, 6));
++        }
++    }
++    try t.expectEqual(@as(usize, 0), saw_put_slot);
++    try t.expectEqual(@as(usize, 1), saw_cb_sh);
++
++    // Mixed/ineligible layer falls back cleanly to put_slot + FP32 combine
++    Rec.n = 0;
++    try moe.fill(mk, stream, layers[1].ffn.moe, sc, 0x20000, 4096, lo, hi, true, 0xD0000);
++    var saw_put_fb: usize = 0;
++    var saw_cb_fb: usize = 0;
++    for (0..Rec.n) |i| {
++        if (Rec.ids[i] == 99) saw_put_fb += 1;
++        if (Rec.ids[i] == kid(ks.combine)) {
++            saw_cb_fb += 1;
++            try t.expectEqual(@as(u64, sc.ey + lo * 9 * 4096 * 4), Rec.args[i][0]);
++            try t.expectEqual(@as(u32, 1), Rec.word(i, 1)); // y_f32 == 1
++        }
++    }
++    try t.expectEqual(@as(usize, 1), saw_put_fb);
++    try t.expectEqual(@as(usize, 1), saw_cb_fb);
++}
+diff --git a/zig/src/families/glm/cuda_moe.zig b/zig/src/families/glm/cuda_moe.zig
+index a5c8a68..a417599 100644
+--- a/zig/src/families/glm/cuda_moe.zig
++++ b/zig/src/families/glm/cuda_moe.zig
+@@ -51,8 +51,17 @@ pub const Kernels = struct {
+     topk_tau: f32 = 0.0,
+     topk_min: u8 = 6,
+     topk_renorm: bool = true,
++    exl3_bf16_slots: bool = false,
+ };
+ 
++/// Single source of truth binding EXL3 BF16 slot format across producer (`body`), piece byte offsets (`fill`),
++/// and fused FP32-shared reducer (`combineBf16Shared`).
++pub fn bf16SlotsExl3(k: Kernels, l: Layer, prompt: bool) bool {
++    if (!prompt or !k.exl3_bf16_slots) return false;
++    const w = l.exl3 orelse return false;
++    return exl3.promptEligible(w, l.count, l.routed.dims, l.routed.width);
++}
++
+ /// forward.moe_block: out [rows][dims] fp32 partial; `prompt`: 64-pair items, the prompt kernels, bf16 slot rows.
+ pub fn block(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_stride: usize, rows: usize, prompt: bool, out: u64) !void {
+     try body(k, stream, l, s, x, x_stride, rows, prompt);
+@@ -72,7 +81,7 @@ pub fn body(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_str
+     defer stamp.end();
+     if (k.prof) |p| p.mark(stream, .router);
+     defer if (k.prof) |p| p.mark(stream, .routed);
+-    if (l.exl3) |w| return exl3.run(k.exl3, k.experts, stream, w, s.x3, s.plan, x, x_stride, s.pick, slots, rows, l.count, d, l.routed.width, l.routed.limit, prompt, s.ey, s.eact);
++    if (l.exl3) |w| return exl3.runFormat(k.exl3, k.experts, stream, w, s.x3, s.plan, x, x_stride, s.pick, slots, rows, l.count, d, l.routed.width, l.routed.limit, prompt, s.ey, s.eact, bf16SlotsExl3(k, l, prompt));
+     const plan: experts.Plan = .{ .route = s.plan, .slots = slots, .experts = l.count + 1, .prompt = prompt, .fact = !prompt and k.experts.fact and l.routed.format == .nvfp4 };
+     try experts.route(k.experts, stream, s.pick, rows * slots, plan);
+     try experts.run(k.experts, stream, .gate_up, l.routed, plan, x, x_stride, rows, s.eact, shared_id);
+@@ -86,11 +95,15 @@ pub fn fill(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_str
+     const d = l.routed.dims;
+     const slots = l.top_k + 1;
+     const n = hi - lo;
+-    const bf16_slots = prompt and l.exl3 == null; // the slot rows: bf16 in an NVFP4 prompt chunk, else fp32
++    const exl3_bf16 = bf16SlotsExl3(k, l, prompt);
++    const bf16_slots = (prompt and l.exl3 == null) or exl3_bf16;
+     const eb: usize = if (bf16_slots) 2 else 4;
+     try projection.matmul(k.set, stream, l.shared_gu, x + lo * x_stride * 2, x_stride, s.sgu + lo * 2 * l.shared * 2, s.mm_part, n, 2 * l.shared, d, false);
+     try glue.swiglu(k.set, stream, s.sgu + lo * 2 * l.shared * 2, s.sact + lo * l.shared * 2, s.sxs + lo * (l.shared / 64) * 4, l.routed.limit, n, l.shared);
+     try projection.matmul(k.set, stream, l.shared_down, s.sact + lo * l.shared * 2, l.shared, s.sy + lo * d * 4, s.mm_part, n, d, l.shared, true);
++    if (exl3_bf16) {
++        return glue.combineBf16Shared(k.set, stream, s.ey + lo * slots * d * 2, s.sy + lo * d * 4, s.wts + lo * slots * 4, out, n, d, slots, l.top_k);
++    }
+     var a: cuda.Args = .{};
+     a.add(s.sy + lo * d * 4);
+     a.add(s.ey + lo * slots * d * eb);
+diff --git a/zig/src/families/glm/cuda_prompts.zig b/zig/src/families/glm/cuda_prompts.zig
+index 86d958e..7d4f0de 100644
+--- a/zig/src/families/glm/cuda_prompts.zig
++++ b/zig/src/families/glm/cuda_prompts.zig
+@@ -50,6 +50,9 @@ pub fn pass(e: anytype, parts: []const engine.Prompt, firsts: []u32, comptime Fo
+     if (comptime @hasField(Forward, "latent_mma") and @hasField(@TypeOf(e.settings), "latent_mma")) {
+         f.latent_mma = e.settings.latent_mma;
+     }
++    if (comptime @hasField(Forward, "exl3_bf16_slots") and @hasField(@TypeOf(e.settings), "exl3_bf16_slots")) {
++        f.exl3_bf16_slots = e.settings.exl3_bf16_slots;
++    }
+     // TF_GLM_KV_SHARD: a prompt one rank holds alone attends owner-computed, unpieced (an engine without it: none)
+     if (comptime @hasField(@TypeOf(e.settings), "kv_shard") and @hasDecl(@TypeOf(e.*), "kvCtx")) if (e.settings.kv_shard.on) {
+         f.kv = e.kvCtx();
+diff --git a/zig/src/families/glm/cuda_ranks.zig b/zig/src/families/glm/cuda_ranks.zig
+index 8312335..25ba066 100644
+--- a/zig/src/families/glm/cuda_ranks.zig
++++ b/zig/src/families/glm/cuda_ranks.zig
+@@ -37,6 +37,7 @@ pub const Settings = struct {
+     topk_renorm: bool = true, // TF_GLM_TOPK_RENORM: renormalize kept routed weights before scaling (0 or 1)
+     mla_fused: bool = true, // TF_GLM_MLA_FUSED: 1 (bit-exact pipelined non-split-K FP8 paged MLA prefill) or 0
+     latent_mma: bool = true, // TF_GLM_LATENT_MMA: 1 (batched BF16 MMA absorb_q/expand_v on prompt) or 0
++    exl3_bf16_slots: bool = false, // TF_GLM_EXL3_BF16_SLOTS: 1 (L3a-2A+ BF16 prompt slots + FP32 shared combine) or 0 (default off)
+ 
+     /// The settings `get` gives, blank text as unset; `problem` names a value that is not one of the choices.
+     pub fn read(comptime get: *const fn ([:0]const u8) ?[]const u8, problem: *[]const u8) !Settings {
+@@ -218,6 +219,12 @@ pub const Settings = struct {
+                 return error.BadSetting;
+             }
+         }
++        if (get("TF_GLM_EXL3_BF16_SLOTS")) |v| {
++            if (std.mem.eql(u8, v, "1")) s.exl3_bf16_slots = true else if (std.mem.eql(u8, v, "0")) s.exl3_bf16_slots = false else {
++                problem.* = "TF_GLM_EXL3_BF16_SLOTS: 0 or 1";
++                return error.BadSetting;
++            }
++        }
+         // refused here, before the weights load: the wire's bootstrap meets at rank 0, its kernel comes from the image
+         if (s.roce_multi and (get("TF_TP_MASTER") == null or get("TF_TP_KERNEL_IMAGE") == null)) {
+             problem.* = "TF_GLM_ROCE_MULTI=1 requires TF_TP_MASTER and TF_TP_KERNEL_IMAGE";
+@@ -285,6 +292,7 @@ pub const Fingerprint = extern struct {
+     topk_cfg: u32 = (6 << 1) | 1, // (TF_GLM_TOPK_MIN << 1) | TF_GLM_TOPK_RENORM
+     mla_fused: u32 = 1, // TF_GLM_MLA_FUSED: 1 (bit-exact pipelined non-split-K FP8 paged MLA prefill) or 0
+     latent_mma: u32 = 1, // TF_GLM_LATENT_MMA: 1 (batched BF16 MMA absorb_q/expand_v on prompt) or 0
++    exl3_bf16_slots: u32 = 0, // TF_GLM_EXL3_BF16_SLOTS: 1 (EXL3 BF16 prompt slots + FP32 shared combine) or 0
+     capacity: u64, // tokens a sequence holds
+     heat_high: f64, // the heat bands in degrees (0 and 0: off): every rank must wait alike
+     heat_low: f64,
+@@ -327,6 +335,7 @@ pub const Fingerprint = extern struct {
+         topk_cfg,
+         mla_fused,
+         latent_mma,
++        exl3_bf16_slots,
+         capacity,
+         heat_high,
+         heat_low,
+@@ -375,6 +384,7 @@ pub const Fingerprint = extern struct {
+             .topk_cfg = (@as(u32, s.topk_min) << 1) | @intFromBool(s.topk_renorm),
+             .mla_fused = @intFromBool(s.mla_fused),
+             .latent_mma = @intFromBool(s.latent_mma),
++            .exl3_bf16_slots = @intFromBool(s.exl3_bf16_slots),
+             .capacity = capacity,
+             .heat_high = if (s.heat) |b| b.high_c else 0,
+             .heat_low = if (s.heat) |b| b.low_c else 0,
+@@ -425,6 +435,7 @@ pub fn mismatch(all: []const Fingerprint) ?Mismatch {
+             "topk_cfg",
+             "mla_fused",
+             "latent_mma",
++            "exl3_bf16_slots",
+             "capacity",
+             "heat_high",
+             "heat_low",
+@@ -557,6 +568,7 @@ fn explain(f: Fingerprint.Field) []const u8 {
+         .topk_cfg => "TF_GLM_TOPK_MIN or TF_GLM_TOPK_RENORM",
+         .mla_fused => "TF_GLM_MLA_FUSED",
+         .latent_mma => "TF_GLM_LATENT_MMA",
++        .exl3_bf16_slots => "TF_GLM_EXL3_BF16_SLOTS",
+         .capacity => "the sequence capacity (the context)",
+         .heat_high => "TF_HEAT_HIGH",
+         .heat_low => "TF_HEAT_LOW",
+diff --git a/zig/src/families/glm/cuda_ranks_test.zig b/zig/src/families/glm/cuda_ranks_test.zig
+index 0fe7f05..66302b3 100644
+--- a/zig/src/families/glm/cuda_ranks_test.zig
++++ b/zig/src/families/glm/cuda_ranks_test.zig
+@@ -87,6 +87,8 @@ test "fingerprints: agreeing ranks pass; the first differing field and rank are
+     try std.testing.expectEqual(Mismatch{ .field = .mla_fused, .rank = 1 }, mismatch(&all).?);
+     all[1] = Fingerprint.of(2, 1, .{ .latent_mma = false }, 8192, true, h0, h0, hashBytes("/hub/snapshots/423acf37"));
+     try std.testing.expectEqual(Mismatch{ .field = .latent_mma, .rank = 1 }, mismatch(&all).?);
++    all[1] = Fingerprint.of(2, 1, .{ .exl3_bf16_slots = true }, 8192, true, h0, h0, hashBytes("/hub/snapshots/423acf37"));
++    try std.testing.expectEqual(Mismatch{ .field = .exl3_bf16_slots, .rank = 1 }, mismatch(&all).?);
+ }
+ 
+ test "TF_GLM_TOPK_TAU, _MIN, _RENORM: off by default, bounded parsing, refusals and rank agreement" {
+@@ -197,6 +199,29 @@ test "TF_GLM_LATENT_MMA: on by default, 0 or 1, bad value refused" {
+     try std.testing.expectEqualStrings("TF_GLM_LATENT_MMA: 0 or 1", problem);
+ }
+ 
++test "TF_GLM_EXL3_BF16_SLOTS: off by default, 0 or 1, bad value refused" {
++    const Env = struct {
++        fn empty(_: [:0]const u8) ?[]const u8 {
++            return null;
++        }
++        fn off(k: [:0]const u8) ?[]const u8 {
++            return if (std.mem.eql(u8, k, "TF_GLM_EXL3_BF16_SLOTS")) "0" else null;
++        }
++        fn on(k: [:0]const u8) ?[]const u8 {
++            return if (std.mem.eql(u8, k, "TF_GLM_EXL3_BF16_SLOTS")) "1" else null;
++        }
++        fn bad_v(k: [:0]const u8) ?[]const u8 {
++            return if (std.mem.eql(u8, k, "TF_GLM_EXL3_BF16_SLOTS")) "true" else null;
++        }
++    };
++    var problem: []const u8 = "";
++    try std.testing.expect(!(try Settings.read(&Env.empty, &problem)).exl3_bf16_slots);
++    try std.testing.expect(!(try Settings.read(&Env.off, &problem)).exl3_bf16_slots);
++    try std.testing.expect((try Settings.read(&Env.on, &problem)).exl3_bf16_slots);
++    try std.testing.expectError(error.BadSetting, Settings.read(&Env.bad_v, &problem));
++    try std.testing.expectEqualStrings("TF_GLM_EXL3_BF16_SLOTS: 0 or 1", problem);
++}
++
+ /// A world seen from `rank`: a group that sends to or receives from a rank it cannot reach fails at its end.
+ pub const Fabric = struct {
+     pub var world: usize = 4;
+@@ -306,7 +331,7 @@ test "every media limit is part of the ranks' agreement" {
+ test "every scheduling and identity field that differs stops the ranks" {
+     const zero = Fingerprint.of(2, 0, .{}, 8192, true, @splat(0), @splat(0), hashBytes("/same"));
+     const one = Fingerprint.of(2, 1, .{}, 8192, true, @splat(0), @splat(0), hashBytes("/same"));
+-    inline for (.{ "layout", "world", "rank", "pages", "split", "kda_wide", "kda_pad", "kv_live_half", "pieces", "solo", "pair", "layers", "mtp", "mtp_body", "vision", "video_tokens", "max_images", "max_videos", "max_frames", "roce_multi", "roce_wide", "kv_host", "topk_tau_bits", "topk_cfg", "mla_fused", "latent_mma", "capacity", "heat_high", "heat_low", "kv_host_gib" }) |name| {
++    inline for (.{ "layout", "world", "rank", "pages", "split", "kda_wide", "kda_pad", "kv_live_half", "pieces", "solo", "pair", "layers", "mtp", "mtp_body", "vision", "video_tokens", "max_images", "max_videos", "max_frames", "roce_multi", "roce_wide", "kv_host", "topk_tau_bits", "topk_cfg", "mla_fused", "latent_mma", "exl3_bf16_slots", "capacity", "heat_high", "heat_low", "kv_host_gib" }) |name| {
+         var all = [_]Fingerprint{ zero, one };
+         @field(all[1], name) += 1;
+         try std.testing.expectEqual(@field(Fingerprint.Field, name), mismatch(&all).?.field);
+diff --git a/zig/src/families/glm/cuda_state.zig b/zig/src/families/glm/cuda_state.zig
+index c1791f5..a4ca6ea 100644
+--- a/zig/src/families/glm/cuda_state.zig
++++ b/zig/src/families/glm/cuda_state.zig
+@@ -228,18 +228,41 @@ pub const Buffers = struct {
+     mx: u64, // bf16 [rows][dims]: its stream
+     part: u64, // fp32 [rows][dims]: this rank's partial rows a split exchange sends from
+ 
++    pub const Options = struct {
++        exl3_bf16_slots: bool = false,
++    };
++
+     pub fn init(d: *const cuda.Driver, w: *const weights.Weights, rows: usize, prefill: bool, capacity: usize) !Buffers {
+-        return make(d, w, rows, prefill, capacity, rows, prefill, null);
++        return make(d, w, rows, prefill, capacity, rows, prefill, null, .{});
++    }
++
++    pub fn initWith(d: *const cuda.Driver, w: *const weights.Weights, rows: usize, prefill: bool, capacity: usize, opts: Options) !Buffers {
++        return make(d, w, rows, prefill, capacity, rows, prefill, null, opts);
+     }
+ 
+     /// A shared window's scratch: `rows` rows of several streams, each one's attention and KDA chain on `window_rows`.
+     pub fn initShared(d: *const cuda.Driver, w: *const weights.Weights, rows: usize, capacity: usize) !Buffers {
+-        return make(d, w, rows, false, capacity, window_rows, true, null);
++        return make(d, w, rows, false, capacity, window_rows, true, null, .{});
+     }
+ 
+     /// A paired step's second chunk: its own rows across sites and streams, and `of`'s scratch for one site's work.
+     pub fn initTwin(d: *const cuda.Driver, w: *const weights.Weights, of: *const Buffers, capacity: usize) !Buffers {
+-        return make(d, w, of.rows, of.prefill, capacity, of.rows, of.prefill, of);
++        return make(d, w, of.rows, of.prefill, capacity, of.rows, of.prefill, of, .{});
++    }
++
++    /// Only shrink prompt `moe.ey` to BF16 bytes when every loaded EXL3 MoE layer is prompt-eligible (Red Gate 1).
++    pub fn allPromptBf16Ey(w: *const weights.Weights, prefill: bool, exl3_bf16_slots: bool) bool {
++        if (!prefill or !exl3_bf16_slots) return false;
++        const D: usize = w.config.hidden;
++        const ew: usize = w.share.moe.len();
++        const count: usize = w.config.experts;
++        for (w.layers) |l| if (l.ffn == .moe) if (l.ffn.moe.exl3) |x| {
++            if (!exl3.promptEligible(x, count, D, ew)) return false;
++        };
++        if (w.mtp) |m| if (m.layer.ffn == .moe) if (m.layer.ffn.moe.exl3) |x| {
++            if (!exl3.promptEligible(x, count, D, ew)) return false;
++        };
++        return true;
+     }
+ 
+     /// The fields a twin holds apart, by their index in make's sizes (make reads the fields from these indexes too).
+@@ -254,7 +277,7 @@ pub const Buffers = struct {
+     }
+ 
+     /// `seg`: a stream's most attention rows; `own_proj`: its KDA projection rows are here, not in the state.
+-    fn make(d: *const cuda.Driver, w: *const weights.Weights, rows: usize, prefill: bool, capacity: usize, seg: usize, own_proj: bool, twin: ?*const Buffers) !Buffers {
++    fn make(d: *const cuda.Driver, w: *const weights.Weights, rows: usize, prefill: bool, capacity: usize, seg: usize, own_proj: bool, twin: ?*const Buffers, opts: Options) !Buffers {
+         const c = &w.config;
+         const s = &w.share;
+         const D: usize = c.hidden;
+@@ -284,6 +307,7 @@ pub const Buffers = struct {
+         var split = false; // a KDA stack in two parts moves each part's rows through one more buffer
+         for (w.layers) |l| split = split or (l.mixer == .kda and l.mixer.kda.proj == .split);
+         const hist_len = if (pairs > cuda.grouped.small) (pairs + cuda.grouped.small - 1) / cuda.grouped.small * (count + 1) else 1;
++        const ey_elem_bytes: usize = if (allPromptBf16Ey(w, prefill, opts.exl3_bf16_slots)) 2 else 4;
+         const sizes: [twin_checked]usize = .{
+             rows * 4,     rows * S * D * 2, rows * D * 2,           rows * (D / 64) * 4,
+             rows * S * 4, rows * S * S * 4, glue.hcPartBytes(rows), s.world * rows * D * 4,
+@@ -313,7 +337,7 @@ pub const Buffers = struct {
+             rows * count * 4, pairs * 4, pairs * 4, pairs * 4, // mlog, pick, wts, members
+             experts.maxItems(pairs, count + 1, experts.tile) * 3 * 4, // items (the decode tile's count bounds the prompt's)
+             8,              @max(1, pairs) * 4, hist_len * 4, // counts, rank, hist
+-            pairs * ew * 2, pairs * D * 4,      rows * 2 * sh * 2,
++            pairs * ew * 2, pairs * D * ey_elem_bytes, rows * 2 * sh * 2,
+             rows * sh * 2,
+             rows * (sh / 64) * 4, rows * D * 4, // sxs, sy
+             rows * D * 2,         rows * D * 2,
+-- 
+2.43.0
+
