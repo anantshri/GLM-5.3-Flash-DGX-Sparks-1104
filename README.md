@@ -37,6 +37,97 @@ The engine is TensorFold 1.1.9 at commit `f350cd3e` ([ashhart/TensorFold](https:
 `patches/engine/*.patch` files, compiled with Zig 0.17.0 for `sm_121` by `docker/Dockerfile`.
 
 
+## fleet-opt-20261223 — what this branch carries over upstream `main`
+
+This fork maintains our serving configuration of the recipe on a 2x DGX
+Spark (GB10) pair, TP=2, in the same pattern as our llama.cpp fleet-opt
+branches: upstream main is the base, everything we change is recorded in
+commits on this branch, and rollbacks are branch switches.
+
+**1. Engine: PR #90 cherry-picked.** `patches/engine/0017-0034` (18 patches,
+authored by aleka07, cherry-picked from
+[PR #90](https://github.com/MiaAI-Lab/GLM-5.3-Flash-DGX-Sparks-1104/pull/90)
+commit `1e61086`) on top of the recipe's `0001-0016` — 34 engine patches
+total, `patches/engine/SHA256SUMS` pins every file. The stack is strictly
+bit-exact vs stock: on our pair every greedy answer was byte-identical to
+the unpatched engines (answer sha `5b1ec129` across all arms and both
+engine lines). Issue #72's 1.3.0-vs-1.1.9 prefill regression (1845 -> 1390
+t/s on a community pair) is closed by this stack on ours.
+
+**2. Knobs exposed in `scripts/config.sh` / `start.sh`** (answers open
+issues #77 and #87):
+
+| knob | default | measured on our pair |
+|---|---|---|
+| `REQUEST_STARTS` -> `TF_GLM_REQUEST_STARTS=1` | 1 | warm turn-2 resumes at the previous turn's end: 40,165/40,168 tokens cached (19 uncached), 0.36 s vs 1.09 s on the 4,096-token grid; cold prefill and greedy replies unchanged; C=4 +7-8% |
+| `PREFILL_REDUCE` -> `TF_GLM_PREFILL_REDUCE=ring` | ring | par-to-better at TP=2 (alone: C=4 110.8 vs 108.0); combined with REQUEST_STARTS: C=4 117.4 |
+
+Both are refused by the engine with `TF_KV_SHARE > 0` and
+`--learn-conversations` — neither is set by the recipe's defaults.
+
+**3. `scripts/baremetal/` — the no-Docker ops path** (what we run; the
+Docker flow is untouched):
+
+| script | purpose |
+|---|---|
+| `build-tf-glm-w3.sh` | standalone on-device build: zig 0.17.0 (sha-pinned), TF 1.3.0 + the 34 checksum-verified patches, xgrammar v0.2.8, vision codecs, NCCL wheel -> `$W3_ROOT/prefix` |
+| `serve-tf-glm-pair-w3.sh` | TP=2 rank launcher (rank 1 over ssh, rank 0 local): roster guard, memguard, unconditional worker prefix sync (the engine refuses ranks whose program digests differ), loopback bind, the shipped knobs carried to both ranks |
+| `stop-tf-glm-pair-w3.sh` | stops both ranks, waits for exit |
+| `bench-tf-glm.sh` / `bench-warm.sh` | pp/tg bench (greedy + answer sha, usage-token accounting — SSE chunks are multi-token under DFlash2) and the warm-turn resume probe |
+| `opt-campaign.sh` | A/B campaign driver (`ARMS=W3,REQSTARTS,RING`) |
+
+`scripts/local.sh` stays machine-local here, exactly as upstream intends
+(upstream gitignores it and so does this fork): it carries the per-pair
+worker ssh alias and local paths, which we deliberately keep out of any
+published branch. Configure it on each machine before the first start —
+`serve-tf-glm-pair-w3.sh` sources it through `scripts/config.sh` and the
+launchers fail fast (`E_WORKER`) when it is missing.
+
+**Measured on our pair** (2x DGX Spark GB10, TP=2 over dual CX7 rails,
+1,048,576 context, `PARALLEL=8`, KV=fp8 on pages, DENSE=q8, HEAD=q8,
+DFlash2 drafter at 4 bits; greedy temperature=0 with per-stream answer sha
+recorded on every run — all builds below produced byte-identical replies,
+answer sha `5b1ec129`; 2026-12-23):
+
+| build | cold prefill 8K / 64K (t/s) | tg C=1 (t/s) | tg C=4 total (t/s) | runs |
+|---|---|---|---|---|
+| upstream `main` (TF 1.3.0 + 0001-0016) | 1321 / 1387 | 35.8 | 103.3 | 1 |
+| TF tip v1.4.8, unpatched (research tree) | 1385-1404 / 1390-1404 | 35.5-36.0 | 106.8-108.4 | 3 |
+| this branch, stock (stack before the two knobs) | 1667-1687 / 1710-1715 | 35.6-36.2 | 108.0-109.7 | 3 |
+| **this branch, as shipped (stack + both knobs)** | **1686-1689 / 1711-1723** | **35.7-36.2** | **117.4** | 2 |
+
+Warm turns (bench-warm.sh: a cold ~40k-token conversation turn, then a short
+follow-up on the same conversation):
+
+| | turn-2 cached | turn-2 wall |
+|---|---|---|
+| 4,096-token grid (stock) | 38,912 of 40,184 (1,272 re-prefilled) | 1.09 s |
+| `REQUEST_STARTS=1` | 40,165 of 40,184 (19 re-prefilled) | **0.36 s** |
+
+Reference points, so these numbers can be calibrated instead of admired:
+
+- The recipe README's served-pair numbers on this hardware shape: ~1,812 t/s
+  prefill, 38.4-39.5 t/s decode C=1 — measured on the 1.1.9-era image (121
+  engine patches) with a third Spark running the client harness.
+- Issue #72 (community pair, same 2x GB10 shape, matched A/B, identical
+  config): 1.1.9 = 1,845 t/s prefill / 36.6 / 115.4; the 1.3.0 line = 1,390 /
+  34.9 / 102. That regression is what this branch's stack closes: our prefill
+  (1,710-1,723) is 93-94% of the 1.1.9 reference and C=4 (117.4) exceeds it.
+- A #72 commenter reports 50-55 t/s single-stream on "real payloads" with
+  1.1.9 vs 38 on 1.3.0 — content-dependent; our C=1 numbers are on
+  pseudo-word bench prompts, which under-draft the DFlash2 copy drafter
+  (prose drafts better; expect higher on natural text).
+
+What these numbers are not: they are not the author's harness (ours runs
+head-local, no third-Spark client), the tg C=1 spread on identical config
+and content across this session was 35.5-36.2 (~2%), and the cold-prefill
+ladder beyond 64K was not re-run on this branch (the 12-22 ladder on the
+older build was flat 1,225-1,322 t/s from 2.7K to 829K tokens; nothing in
+the 0017-0034 stack changes long-context scaling).
+
+Rollback: `git checkout main` and rebuild (or keep the previous prefix and
+its launcher).
+
 ## Why this engine on a Spark
 
 - `sm_121` is the engine's default `-Dsm` target, GLM at tensor parallel over hosts is an upstream-measured
