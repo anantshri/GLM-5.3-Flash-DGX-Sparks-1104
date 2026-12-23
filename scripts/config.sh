@@ -248,6 +248,22 @@ KV_SHARD="${KV_SHARD:-0}"
 # On the pair it gave +2% at one stream unsharded (2026-11-11) and +2.2-2.7% at one, +1.1% at four with KV_SHARD=1
 # (issue #54), token hashes identical. Both ranks must agree (the fingerprint carries it). 1 (default): on; 0: off.
 L2PF="${L2PF:-1}"
+
+# REQUEST_STARTS (TF_GLM_REQUEST_STARTS, upstream #2404, TF >= 1.2.7): prompts
+# are cut at message starts, so a follow-up turn resumes at the previous turn's
+# end instead of the 4,096-token grid. Issue #77 measured the grid at ~2.5 s
+# re-prefill per turn at 150k; with this on, a 40k conversation's turn 2
+# resumed 40,165/40,168 tokens in 0.36 s (vs 1.09 s) on a 2x GB10 pair, with
+# cold prefill and greedy replies unchanged. The engine refuses this switch
+# with TF_KV_SHARE > 0 and with --learn-conversations; a stream with starts
+# takes no batched, solo or paired prompt pass (its cold prefill takes the
+# plain path — measured par-to-better at TP=2/PARALLEL=8/1M on this stack).
+REQUEST_STARTS="${REQUEST_STARTS:-1}"
+# PREFILL_REDUCE (TF_GLM_PREFILL_REDUCE): split (the old default) or ring.
+# ring was field-reported +14.5% prefill on a 4x GB10 ring (issue #87); on a
+# 2x GB10 pair it measured par-to-better (C=4 110.8 vs 108.0 alone; combined
+# with REQUEST_STARTS 117.4 vs 108.0-109.7).
+PREFILL_REDUCE="${PREFILL_REDUCE:-ring}"
 VISION="${VISION:-1}"                            # --vision: images (rank 0's tower)
 VISION_MAX_IMAGES="${VISION_MAX_IMAGES:-50}"     # --vision-max-images: images per request (engine default 4, at most 64)
 # --chat-template: auto = with VISION=1, templates/glm-5.3-flash-vision.jinja (the checkpoint's own template, whose media
